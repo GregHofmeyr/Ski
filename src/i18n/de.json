@@ -839,5 +839,8 @@
   "Split view": "Geteilte Ansicht",
   "Switch pane": "Bereich wechseln",
   "Click to show": "Zum Anzeigen klicken",
-  "Close split view": "Geteilte Ansicht schließen"
+  "Close split view": "Geteilte Ansicht schließen",
+  "Terminal pane": "Terminalbereich",
+  "Open terminal pane": "Terminalbereich öffnen",
+  "Close terminal pane": "Terminalbereich schließen"
 }

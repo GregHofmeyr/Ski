@@ -839,5 +839,8 @@
   "Split view": "分屏视图",
   "Switch pane": "切换窗格",
   "Click to show": "点击以显示",
-  "Close split view": "关闭分屏视图"
+  "Close split view": "关闭分屏视图",
+  "Terminal pane": "终端面板",
+  "Open terminal pane": "打开终端面板",
+  "Close terminal pane": "关闭终端面板"
 }

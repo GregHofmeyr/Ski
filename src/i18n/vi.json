@@ -839,5 +839,8 @@
   "Split view": "Chia đôi khung nhìn",
   "Switch pane": "Chuyển khung",
   "Click to show": "Nhấn để hiển thị",
-  "Close split view": "Đóng chia đôi khung nhìn"
+  "Close split view": "Đóng chia đôi khung nhìn",
+  "Terminal pane": "Khung terminal",
+  "Open terminal pane": "Mở khung terminal",
+  "Close terminal pane": "Đóng khung terminal"
 }

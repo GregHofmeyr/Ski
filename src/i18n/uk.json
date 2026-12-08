@@ -839,5 +839,8 @@
   "Split view": "Розділити вікно",
   "Switch pane": "Перемкнути панель",
   "Click to show": "Натисніть, щоб показати",
-  "Close split view": "Закрити розділення"
+  "Close split view": "Закрити розділення",
+  "Terminal pane": "Панель термінала",
+  "Open terminal pane": "Відкрити панель термінала",
+  "Close terminal pane": "Закрити панель термінала"
 }

@@ -839,5 +839,8 @@
   "Split view": "Разделить окно",
   "Switch pane": "Переключить панель",
   "Click to show": "Нажмите, чтобы показать",
-  "Close split view": "Закрыть разделение"
+  "Close split view": "Закрыть разделение",
+  "Terminal pane": "Панель терминала",
+  "Open terminal pane": "Открыть панель терминала",
+  "Close terminal pane": "Закрыть панель терминала"
 }

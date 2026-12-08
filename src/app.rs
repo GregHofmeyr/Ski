@@ -111,6 +111,7 @@ enum MenuAction {
     Unavailable(&'static str),
     /// Split the tab, or go back to one folder.
     ToggleSplit,
+    ToggleTerminal,
     Open(FileItem),
     OpenPath(PathBuf),
     OpenInNewTab(PathBuf),
@@ -2407,6 +2408,10 @@ impl SkiApp {
         if self.handle_split_keys(ctx) {
             handled = true;
         }
+        if !self.picking() && self.is_act_pressed(ctx, crate::keymap::Action::ToggleTerminal) {
+            self.toggle_terminal();
+            handled = true;
+        }
         if !self.picking() && self.is_act_pressed(ctx, crate::keymap::Action::OpenTerminal) {
             let here = self.current_path.clone();
             self.open_terminal(&here);
@@ -2684,6 +2689,7 @@ impl eframe::App for SkiApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }
         self.poll_partner_listing();
+        self.poll_terminal();
         self.poll_watch(&ctx);
         self.poll_drives(&ctx);
         self.poll_network(&ctx);
@@ -4807,6 +4813,7 @@ impl SkiApp {
             MenuAction::MakeLink(paths) => self.make_links(paths),
             MenuAction::OpenTerminal(path) => self.open_terminal(&path),
             MenuAction::ToggleSplit => self.toggle_split(),
+            MenuAction::ToggleTerminal => self.toggle_terminal(),
             MenuAction::OpenAsAdmin(path) => self.open_as_admin(&path),
             MenuAction::InvertSelection => self.invert_selection(),
             MenuAction::SelectPattern => self.open_select_pattern(),
@@ -5135,6 +5142,8 @@ impl SkiApp {
                     mark.push(icon_entry(here));
                     mark.push((icons::TERMINAL, tr("Open in terminal"), MenuAction::OpenTerminal(here.clone())));
                     mark.push((icons::VIEW_COLUMN, if self.is_split() { tr("Close split view") } else { tr("Split view") }, MenuAction::ToggleSplit));
+                    let has_terminal = self.tabs[self.active_tab].split.as_ref().is_some_and(|s| s.terminal.is_some());
+                    mark.push((icons::TERMINAL, if has_terminal { tr("Close terminal pane") } else { tr("Open terminal pane") }, MenuAction::ToggleTerminal));
                     mark.push((icons::APPS, tr("Open with…"), MenuAction::OpenWith(here.clone())));
                     mark.extend(admin_entry(here));
                     mark
@@ -5301,6 +5310,7 @@ impl SkiApp {
             MenuAction::NewFile => A::NewFile,
             MenuAction::Refresh => A::Refresh,
             MenuAction::ToggleSplit => A::ToggleSplit,
+            MenuAction::ToggleTerminal => A::ToggleTerminal,
             MenuAction::NewWindow => A::NewWindow,
             MenuAction::NewTab => A::NewTab,
             MenuAction::Duplicate(_) => A::Duplicate,

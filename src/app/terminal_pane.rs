@@ -11,6 +11,9 @@ use std::sync::mpsc;
 
 use eframe::egui;
 
+use super::SkiApp;
+use crate::ui::theme::SerpantinumTheme;
+
 /// The `.zshrc` Ski writes into its `ZDOTDIR`; the user's own is sourced, never edited.
 pub(super) fn zshrc() -> &'static str {
     r#"# Written by Ski for its in-app terminal; your own ~/.zshrc is sourced below.
@@ -57,6 +60,8 @@ impl TerminalPane {
     pub(super) fn spawn(ctx: &egui::Context, id: u64, cwd: &Path, remote: Option<Vec<String>>) -> io::Result<Self> {
         match remote {
             Some(argv) if !argv.is_empty() => Self::start(ctx, id, cwd, argv[0].clone(), argv[1..].to_vec(), HashMap::new(), None),
+            // Tests never start the user's shell, which would read their config and history
+            _ if cfg!(test) => Self::start(ctx, id, cwd, "/bin/cat".to_owned(), Vec::new(), HashMap::new(), None),
             _ => {
                 let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".to_owned());
                 Self::spawn_shell(ctx, id, cwd, &shell, HashMap::new())
@@ -116,6 +121,102 @@ impl TerminalPane {
             }
         }
         self.exited
+    }
+}
+
+fn hex(c: egui::Color32) -> String {
+    format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())
+}
+
+/// The terminal's colours from Ski's theme, so it sits in the window like the panes beside it.
+fn terminal_theme(theme: &SerpantinumTheme) -> egui_term::TerminalTheme {
+    let base = egui_term::ColorPalette::default();
+    let palette = egui_term::ColorPalette {
+        foreground: hex(theme.text),
+        background: hex(theme.base),
+        black: hex(theme.surface1),
+        red: hex(theme.red),
+        green: hex(theme.green),
+        yellow: hex(theme.yellow),
+        blue: hex(theme.blue),
+        magenta: hex(theme.mauve),
+        white: hex(theme.subtext1),
+        bright_black: hex(theme.surface2),
+        bright_red: hex(theme.red),
+        bright_green: hex(theme.green),
+        bright_yellow: hex(theme.peach),
+        bright_blue: hex(theme.blue),
+        bright_magenta: hex(theme.mauve),
+        bright_white: hex(theme.text),
+        dim_foreground: hex(theme.subtext0),
+        ..base
+    };
+    egui_term::TerminalTheme::new(Box::new(palette))
+}
+
+impl SkiApp {
+    /// F4: a terminal in the other side of the split (splitting first), or close it again.
+    pub(super) fn toggle_terminal(&mut self) {
+        if self.picking() {
+            return;
+        }
+        if let Some(split) = self.tabs[self.active_tab].split.as_mut().filter(|s| s.terminal.is_some()) {
+            split.terminal = None;
+            split.terminal_focused = false;
+            return;
+        }
+        if !self.is_split() {
+            self.toggle_split();
+        }
+        let dir = self.current_path.clone();
+        // On an SSH server the terminal logs in there, in the same folder, and does not follow
+        let remote = crate::fs::network::address_of(&dir)
+            .filter(|a| a.scheme == crate::fs::network::Scheme::Sftp)
+            .map(|a| crate::fs::terminal::ssh_command(a.user.as_deref(), &a.host, a.port, &a.path));
+        let cwd = if dir.is_dir() { dir } else { dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")) };
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        match TerminalPane::spawn(&self.ctx, id, &cwd, remote) {
+            Ok(pane) => {
+                if let Some(split) = self.tabs[self.active_tab].split.as_mut() {
+                    split.terminal = Some(pane);
+                    split.terminal_focused = true;
+                }
+            }
+            Err(err) => self.set_toast(err.to_string()),
+        }
+    }
+
+    /// Once per frame: a terminal whose shell ended closes, and the folder beside it comes back.
+    pub(super) fn poll_terminal(&mut self) {
+        let Some(split) = self.tabs[self.active_tab].split.as_mut() else { return };
+        if split.terminal.as_mut().is_some_and(TerminalPane::poll) {
+            split.terminal = None;
+            split.terminal_focused = false;
+        }
+    }
+
+    /// Draw the terminal over the partner side; a click in either pane gives it the keyboard.
+    /// Returns the rect that has the keyboard, for the focus outline.
+    pub(super) fn render_terminal_pane(&mut self, ui: &mut egui::Ui, live_rect: egui::Rect, rect: egui::Rect) -> egui::Rect {
+        let theme = terminal_theme(&self.theme);
+        let font = egui_term::TerminalFont::new(egui_term::FontSettings { font_type: egui::FontId::monospace(crate::ui::material::FONT_BODY) });
+        let pressed = ui.input(|i| i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten());
+        let Some(split) = self.tabs[self.active_tab].split.as_mut() else { return live_rect };
+        if let Some(pos) = pressed {
+            if rect.contains(pos) {
+                split.terminal_focused = true;
+            } else if live_rect.contains(pos) {
+                split.terminal_focused = false;
+            }
+        }
+        let focused = split.terminal_focused;
+        let Some(pane) = split.terminal.as_mut() else { return live_rect };
+        let inner = rect.shrink(8.0);
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+        let view = egui_term::TerminalView::new(&mut child, &mut pane.backend).set_focus(focused).set_theme(theme).set_font(font).set_size(inner.size());
+        child.add(view);
+        if focused { rect } else { live_rect }
     }
 }
 
@@ -206,6 +307,86 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         false
+    }
+
+    fn app_in(name: &str) -> (crate::app::SkiApp, PathBuf) {
+        let base = temp(name);
+        std::fs::create_dir_all(base.join("a")).unwrap();
+        std::fs::create_dir_all(base.join("b")).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = crate::app::SkiApp::new(base.join("a"), crate::ui::theme::SerpantinumTheme::default(), crate::settings::Settings::default(), &ctx);
+        app.reload_items();
+        (app, base)
+    }
+
+    fn split(app: &crate::app::SkiApp) -> &crate::app::split::Split {
+        app.tabs[app.active_tab].split.as_ref().expect("split")
+    }
+
+    #[test]
+    fn f4_opens_terminal_beside_the_folder_and_closes_it() {
+        let (mut app, base) = app_in("f4");
+        app.toggle_terminal();
+        assert!(app.is_split(), "an unsplit tab splits for the terminal");
+        assert!(split(&app).terminal.is_some() && split(&app).terminal_focused);
+        assert_eq!(split(&app).partner.current_path, base.join("a"), "the folder side stays underneath");
+        app.toggle_terminal();
+        assert!(app.is_split() && split(&app).terminal.is_none() && !split(&app).terminal_focused);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn terminal_replaces_the_non_focused_folder_until_closed() {
+        let (mut app, base) = app_in("replace");
+        app.toggle_split();
+        app.tabs[app.active_tab].split.as_mut().unwrap().partner.current_path = base.join("b");
+        app.toggle_terminal();
+        assert_eq!(split(&app).partner.current_path, base.join("b"));
+        app.toggle_terminal();
+        assert_eq!(split(&app).partner.current_path, base.join("b"), "the folder comes back");
+        assert_eq!(app.current_path, base.join("a"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn switch_pane_moves_between_folder_and_terminal() {
+        let (mut app, base) = app_in("switch");
+        let ctx = app.ctx.clone();
+        app.toggle_terminal();
+        app.switch_pane_pending = true;
+        assert!(app.act_on_switch_pane(&ctx));
+        assert!(!split(&app).terminal_focused, "back to the folder");
+        assert_eq!(app.current_path, base.join("a"), "the folder pane stays the same folder");
+        app.switch_pane_pending = true;
+        app.act_on_switch_pane(&ctx);
+        assert!(split(&app).terminal_focused);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn shell_exit_closes_the_terminal() {
+        let (mut app, base) = app_in("exit_closes");
+        app.toggle_terminal();
+        // Under test the terminal runs cat, which ends at end of input
+        let term = app.tabs[app.active_tab].split.as_mut().unwrap().terminal.as_mut().unwrap();
+        type_in(term, "\u{4}");
+        assert!(eventually(3.0, || {
+            app.poll_terminal();
+            split(&app).terminal.is_none()
+        }), "the terminal closed when its shell ended");
+        assert!(app.is_split() && !split(&app).terminal_focused);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unsplit_closes_the_terminal() {
+        let (mut app, base) = app_in("unsplit");
+        app.toggle_terminal();
+        let pid = split(&app).terminal.as_ref().unwrap().shell_pid();
+        app.toggle_split();
+        assert!(!app.is_split());
+        assert!(eventually(1.0, || unsafe { libc::kill(pid, 0) } != 0), "its shell ended");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

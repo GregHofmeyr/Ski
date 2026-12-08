@@ -839,5 +839,8 @@
   "Split view": "Delt visning",
   "Switch pane": "Skift rude",
   "Click to show": "Klik for at vise",
-  "Close split view": "Luk delt visning"
+  "Close split view": "Luk delt visning",
+  "Terminal pane": "Terminalpanel",
+  "Open terminal pane": "Åbn terminalpanel",
+  "Close terminal pane": "Luk terminalpanel"
 }
