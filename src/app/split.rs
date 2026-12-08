@@ -18,6 +18,8 @@ pub(super) struct Split {
     pub(super) focused_right: bool,
     /// The left pane's share of the width.
     pub(super) ratio: f32,
+    /// The partner's folder being read in the background, when it had no listing or a stale one.
+    partner_read: Option<(PathBuf, mpsc::Receiver<std::io::Result<Vec<FileItem>>>)>,
 }
 
 impl SkiApp {
@@ -47,7 +49,7 @@ impl SkiApp {
             partner.items = shows_folder.then(|| self.items.clone());
             let (partner_id, live_id) = (self.next_tab_id, self.next_tab_id + 1);
             self.next_tab_id += 2;
-            self.tabs[self.active_tab].split = Some(Split { partner, partner_id, live_id, focused_right: false, ratio: 0.5 });
+            self.tabs[self.active_tab].split = Some(Split { partner, partner_id, live_id, focused_right: false, ratio: 0.5, partner_read: None });
         }
         self.resync_watch();
     }
@@ -61,6 +63,48 @@ impl SkiApp {
         split.focused_right = !split.focused_right;
         self.tabs[self.active_tab].split = Some(split);
         self.put_tab_state(shown);
+    }
+
+    /// Once per frame: read the partner's folder in the background when it has no listing (a restored
+    /// split, a folder that moved) or one that may have missed changes, and take the listing in.
+    pub(super) fn poll_partner_listing(&mut self) {
+        let (show_hidden, folders_first) = (self.show_hidden, self.folders_first);
+        let ctx = self.ctx.clone();
+        let Some(split) = self.tabs[self.active_tab].split.as_mut() else { return };
+        if let Some((path, rx)) = &split.partner_read {
+            match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => split.partner_read = None,
+                Ok(listing) => {
+                    let current = *path == split.partner.current_path;
+                    split.partner_read = None;
+                    if current {
+                        // A folder that can't be read shows as empty rather than being read again every frame
+                        split.partner.items = Some(listing.unwrap_or_default());
+                        split.partner.stale = false;
+                        split.partner.show_hidden = show_hidden;
+                        split.partner.folders_first = folders_first;
+                        self.resync_watch();
+                    }
+                }
+            }
+            return;
+        }
+        let partner = &split.partner;
+        let settings_changed = partner.show_hidden != show_hidden || partner.folders_first != folders_first;
+        let wanted = partner.items.is_none() || partner.stale || settings_changed;
+        if !wanted || !partner.search_query.trim().is_empty() || is_virtual(&partner.current_path) || !partner.current_path.is_dir() {
+            return;
+        }
+        let path = partner.current_path.clone();
+        let opts = ListOptions { show_hidden, sort_by: partner.sort_by, sort_order: partner.sort_order, folders_first, type_filter: partner.type_filter };
+        let (tx, rx) = mpsc::channel();
+        let read = path.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_folder(&read, &opts));
+            ctx.request_repaint();
+        });
+        split.partner_read = Some((path, rx));
     }
 
     /// The id that keeps the scroll position and animations of the side being drawn apart.
@@ -77,6 +121,7 @@ impl SkiApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
     use crate::settings::Settings;
     use crate::ui::theme::SerpantinumTheme;
 
@@ -163,6 +208,56 @@ mod tests {
         assert_eq!(app.tabs.len(), 1);
         assert!(!app.is_split());
         assert_eq!(app.current_path, base.join("b"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn partner_listing_is_read_when_missing() {
+        let (mut app, base) = split_app("read");
+        app.toggle_split();
+        std::fs::write(base.join("a/later.txt"), "x").unwrap();
+        app.tabs[app.active_tab].split.as_mut().unwrap().partner.items = None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while app.tabs[app.active_tab].split.as_ref().unwrap().partner.items.is_none() && std::time::Instant::now() < deadline {
+            app.poll_partner_listing();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let items = app.tabs[app.active_tab].split.as_ref().unwrap().partner.items.clone().expect("read in the background");
+        assert!(items.iter().any(|i| i.name == "later.txt"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn patching_adds_a_new_file_to_a_parked_state() {
+        let (mut app, base) = split_app("patch");
+        app.toggle_split();
+        let mut state = app.tabs[app.active_tab].split.take().unwrap().partner;
+        std::fs::write(base.join("a/new.txt"), "x").unwrap();
+        let changed = BTreeMap::from([(base.join("a/new.txt"), true)]);
+        watching::patch_parked_state(&mut state, &changed, false, &[], false, true, &|_| true);
+        assert!(state.items.unwrap().iter().any(|i| i.name == "new.txt"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn partner_folder_removed_moves_up() {
+        let (mut app, base) = split_app("gone");
+        show(&mut app, base.join("a/inner"));
+        app.toggle_split();
+        show(&mut app, base.join("b"));
+        std::fs::remove_dir_all(base.join("a/inner")).unwrap();
+        app.patch_parked_tabs(&BTreeMap::new(), false, &[base.join("a/inner")]);
+        assert_eq!(app.partner_folder(), Some(base.join("a").as_path()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn partner_folder_is_watched() {
+        let (mut app, base) = split_app("watch");
+        app.toggle_split();
+        show(&mut app, base.join("b"));
+        app.resync_watch();
+        assert!(app.parked_watch_targets().contains(&base.join("a")));
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use super::*;
+use super::tabs::TabState;
 use crate::fs::scanner::sort_items;
 use crate::fs::watch::{self, Event, Watcher};
 
@@ -114,14 +115,15 @@ impl SkiApp {
     /// Point the monitors at what is on show: the open listing and every parked tab's folder.
     pub(super) fn resync_watch(&mut self) {
         let active = self.watch_targets();
-        let parked = self
-            .tabs
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != self.active_tab)
-            .filter_map(|(_, slot)| slot.saved.as_ref()?.watched().map(Path::to_path_buf))
-            .collect();
+        let parked = self.parked_watch_targets();
         self.watching.follow(active, parked);
+    }
+
+    /// The folders of every parked tab and of the parked side of every split tab.
+    pub(super) fn parked_watch_targets(&self) -> Vec<PathBuf> {
+        let tabs = self.tabs.iter().enumerate().filter(|(i, _)| *i != self.active_tab).filter_map(|(_, slot)| slot.saved.as_ref()?.watched());
+        let partners = self.tabs.iter().filter_map(|slot| slot.split.as_ref()?.partner.watched());
+        tabs.chain(partners).map(Path::to_path_buf).collect()
     }
 
     /// Select the same files again once the listing that is about to be read arrives.
@@ -261,52 +263,63 @@ impl SkiApp {
 
     /// The tabs that are not on show keep their listing current from the same events, so switching
     /// to one needs no read. One that may have missed something (lost events, a flood) is marked
-    /// to be read again when it comes back.
-    fn patch_parked_tabs(&mut self, changed: &BTreeMap<PathBuf, bool>, overflow: bool, gone: &[PathBuf]) {
+    /// to be read again when it comes back. The parked sides of split tabs are kept the same way.
+    pub(super) fn patch_parked_tabs(&mut self, changed: &BTreeMap<PathBuf, bool>, overflow: bool, gone: &[PathBuf]) {
         let (show_hidden, folders_first) = (self.show_hidden, self.folders_first);
-        for idx in 0..self.tabs.len() {
-            if idx == self.active_tab {
-                continue;
+        let mut tabs = std::mem::take(&mut self.tabs);
+        let accepts = |item: &FileItem| self.chooser_accepts(item);
+        for (idx, slot) in tabs.iter_mut().enumerate() {
+            if idx != self.active_tab && let Some(state) = slot.saved.as_mut() {
+                patch_parked_state(state, changed, overflow, gone, show_hidden, folders_first, &accepts);
             }
-            let Some((dir, type_filter, sort_by, sort_order)) =
-                self.tabs[idx].saved.as_ref().and_then(|s| Some((s.watched()?.to_path_buf(), s.type_filter, s.sort_by, s.sort_order)))
-            else {
-                continue;
-            };
-            if gone.contains(&dir) && !dir.is_dir() {
-                // Its folder is gone: it will show the nearest one that is left
-                let mut up = dir;
-                while !up.is_dir() && let Some(parent) = up.parent() {
-                    up = parent.to_path_buf();
-                }
-                if let Some(state) = self.tabs[idx].saved.as_mut() {
-                    state.set_folder(up);
-                }
-                continue;
-            }
-            let mine: Vec<&PathBuf> = changed.keys().filter(|p| p.parent() == Some(dir.as_path())).collect();
-            if overflow || mine.len() > BURST || gone.contains(&dir) {
-                if let Some(state) = self.tabs[idx].saved.as_mut() {
-                    state.stale = true;
-                }
-                continue;
-            }
-            if mine.is_empty() {
-                continue;
-            }
-            let fresh: Vec<FileItem> = mine
-                .iter()
-                .filter(|p| p.symlink_metadata().is_ok())
-                .filter_map(|p| FileItem::from_path(p))
-                .filter(|i| (show_hidden || !i.is_hidden) && type_filter.matches(i) && self.chooser_accepts(i))
-                .collect();
-            let opts = ListOptions { show_hidden, sort_by, sort_order, folders_first, type_filter };
-            let mine: HashSet<&PathBuf> = mine.into_iter().collect();
-            if let Some(items) = self.tabs[idx].saved.as_mut().and_then(|s| s.items.as_mut()) {
-                items.retain(|i| !mine.contains(&i.path));
-                items.extend(fresh);
-                sort_items(items, &opts);
+            if let Some(split) = slot.split.as_mut() {
+                patch_parked_state(&mut split.partner, changed, overflow, gone, show_hidden, folders_first, &accepts);
             }
         }
+        self.tabs = tabs;
+    }
+}
+
+/// Bring one parked listing up to date with the changes the monitor saw.
+pub(super) fn patch_parked_state(
+    state: &mut TabState,
+    changed: &BTreeMap<PathBuf, bool>,
+    overflow: bool,
+    gone: &[PathBuf],
+    show_hidden: bool,
+    folders_first: bool,
+    accepts: &dyn Fn(&FileItem) -> bool,
+) {
+    let Some(dir) = state.watched().map(Path::to_path_buf) else { return };
+    let (type_filter, sort_by, sort_order) = (state.type_filter, state.sort_by, state.sort_order);
+    if gone.contains(&dir) && !dir.is_dir() {
+        // Its folder is gone: it will show the nearest one that is left
+        let mut up = dir;
+        while !up.is_dir() && let Some(parent) = up.parent() {
+            up = parent.to_path_buf();
+        }
+        state.set_folder(up);
+        return;
+    }
+    let mine: Vec<&PathBuf> = changed.keys().filter(|p| p.parent() == Some(dir.as_path())).collect();
+    if overflow || mine.len() > BURST || gone.contains(&dir) {
+        state.stale = true;
+        return;
+    }
+    if mine.is_empty() {
+        return;
+    }
+    let fresh: Vec<FileItem> = mine
+        .iter()
+        .filter(|p| p.symlink_metadata().is_ok())
+        .filter_map(|p| FileItem::from_path(p))
+        .filter(|i| (show_hidden || !i.is_hidden) && type_filter.matches(i) && accepts(i))
+        .collect();
+    let opts = ListOptions { show_hidden, sort_by, sort_order, folders_first, type_filter };
+    let mine: HashSet<&PathBuf> = mine.into_iter().collect();
+    if let Some(items) = state.items.as_mut() {
+        items.retain(|i| !mine.contains(&i.path));
+        items.extend(fresh);
+        sort_items(items, &opts);
     }
 }

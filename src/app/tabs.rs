@@ -10,7 +10,7 @@ pub(super) struct TabState {
     pub(super) focus: Option<PathBuf>,
     back_history: Vec<PathBuf>,
     forward_history: Vec<PathBuf>,
-    search_query: String,
+    pub(super) search_query: String,
     pub(super) type_filter: TypeFilter,
     pub(super) sort_by: SortBy,
     pub(super) sort_order: SortOrder,

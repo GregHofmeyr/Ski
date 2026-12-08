@@ -2664,6 +2664,7 @@ impl eframe::App for SkiApp {
         if self.poll_reload() {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }
+        self.poll_partner_listing();
         self.poll_watch(&ctx);
         self.poll_drives(&ctx);
         self.poll_network(&ctx);
