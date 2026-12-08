@@ -75,7 +75,7 @@ impl SkiApp {
         self.dnd.as_ref().is_some_and(|d| d.active)
     }
 
-    fn drop_target(&self, pos: egui::Pos2, items: &[PathBuf]) -> Option<(PathBuf, egui::Rect)> {
+    pub(super) fn drop_target(&self, pos: egui::Pos2, items: &[PathBuf]) -> Option<(PathBuf, egui::Rect)> {
         let view = self.dnd_view;
         let listing = self.last_item_rects.iter().filter(|(idx, rect)| {
             self.items.get(*idx).is_some_and(|i| i.is_dir && !items.contains(&i.path)) && rect.intersect(view).contains(pos)

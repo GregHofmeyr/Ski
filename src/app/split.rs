@@ -194,6 +194,8 @@ impl SkiApp {
             }
         }
 
+        self.push_partner_drop_zones();
+
         let click = ui.interact(rect, ui.make_persistent_id(("split_partner_click", partner_id)), egui::Sense::click());
         if click.clicked() {
             let under = click.interact_pointer_pos().and_then(|pos| {
@@ -204,6 +206,22 @@ impl SkiApp {
             self.focus_other_pane();
             if let Some(path) = under {
                 self.select_path(&path);
+            }
+        }
+    }
+
+    /// Let files be dropped on the parked side: anywhere on it moves them to its folder, and on one of
+    /// its folders into that folder. Zones pushed later win, so the folders go after the pane.
+    pub(super) fn push_partner_drop_zones(&mut self) {
+        let Some(split) = self.tabs[self.active_tab].split.as_ref() else { return };
+        let rect = split.partner_rect;
+        if split.partner.search_query.trim().is_empty() && !is_virtual(&split.partner.current_path) {
+            self.drop_zones.push(dnd::DropZone { rect, dest: split.partner.current_path.clone() });
+        }
+        let Some(items) = split.partner.items.as_ref() else { return };
+        for (idx, row) in &split.partner_rows {
+            if let Some(item) = items.get(*idx).filter(|i| i.is_dir) {
+                self.drop_zones.push(dnd::DropZone { rect: row.intersect(rect), dest: item.path.clone() });
             }
         }
     }
@@ -435,6 +453,41 @@ mod tests {
         assert_eq!(l.width(), 200.0);
         let (l, _, _) = split_rects(area, 0.95, 6.0);
         assert_eq!(l.width(), 800.0);
+    }
+
+    #[test]
+    fn partner_pane_takes_drops_for_its_folder() {
+        let (mut app, base) = split_app("drop");
+        app.toggle_split();
+        show(&mut app, base.join("b"));
+        app.focus_other_pane();
+        // Focused on a (holding file.txt), partner on b
+        let rect = egui::Rect::from_min_size(egui::pos2(500.0, 0.0), egui::vec2(500.0, 400.0));
+        app.tabs[app.active_tab].split.as_mut().unwrap().partner_rect = rect;
+        app.push_partner_drop_zones();
+        let items = vec![base.join("a/file.txt")];
+        assert_eq!(app.drop_target(egui::pos2(700.0, 100.0), &items).map(|t| t.0), Some(base.join("b")));
+        assert!(app.drop_target(egui::pos2(100.0, 100.0), &items).is_none(), "outside the partner");
+
+        // A folder row inside the partner targets that folder
+        app.drop_zones.clear();
+        std::fs::create_dir_all(base.join("b/sub")).unwrap();
+        let split = app.tabs[app.active_tab].split.as_mut().unwrap();
+        split.partner_rect = rect;
+        let sub = FileItem::from_path(&base.join("b/sub")).unwrap();
+        split.partner.items = Some(vec![sub]);
+        split.partner_rows = vec![(0, egui::Rect::from_min_size(egui::pos2(500.0, 0.0), egui::vec2(500.0, 30.0)))];
+        app.push_partner_drop_zones();
+        assert_eq!(app.drop_target(egui::pos2(700.0, 10.0), &items).map(|t| t.0), Some(base.join("b/sub")));
+        assert_eq!(app.drop_target(egui::pos2(700.0, 100.0), &items).map(|t| t.0), Some(base.join("b")));
+
+        // A partner on the folder the files already sit in refuses them
+        app.drop_zones.clear();
+        app.tabs[app.active_tab].split.as_mut().unwrap().partner.current_path = base.join("a");
+        app.tabs[app.active_tab].split.as_mut().unwrap().partner_rows.clear();
+        app.push_partner_drop_zones();
+        assert!(app.drop_target(egui::pos2(700.0, 100.0), &items).is_none());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
