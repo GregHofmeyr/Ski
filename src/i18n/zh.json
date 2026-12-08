@@ -835,5 +835,7 @@
   "Locked “{}”": "已锁定“{}”",
   "Could not lock “{}”: {}": "无法锁定“{}”：{}",
   "The drive is locked": "驱动器已锁定",
-  "It holds no filesystem that can be mounted": "其中没有可挂载的文件系统"
+  "It holds no filesystem that can be mounted": "其中没有可挂载的文件系统",
+  "Split view": "分屏视图",
+  "Switch pane": "切换窗格"
 }

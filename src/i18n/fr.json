@@ -835,5 +835,7 @@
   "Locked “{}”": "« {} » verrouillé",
   "Could not lock “{}”: {}": "Impossible de verrouiller « {} » : {}",
   "The drive is locked": "Le disque est verrouillé",
-  "It holds no filesystem that can be mounted": "Il ne contient aucun système de fichiers montable"
+  "It holds no filesystem that can be mounted": "Il ne contient aucun système de fichiers montable",
+  "Split view": "Vue scindée",
+  "Switch pane": "Changer de volet"
 }

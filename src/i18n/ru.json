@@ -835,5 +835,7 @@
   "Locked “{}”": "«{}» заблокирован",
   "Could not lock “{}”: {}": "Не удалось заблокировать «{}»: {}",
   "The drive is locked": "Диск заблокирован",
-  "It holds no filesystem that can be mounted": "На нём нет файловой системы, которую можно смонтировать"
+  "It holds no filesystem that can be mounted": "На нём нет файловой системы, которую можно смонтировать",
+  "Split view": "Разделить окно",
+  "Switch pane": "Переключить панель"
 }

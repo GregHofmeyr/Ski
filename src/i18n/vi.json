@@ -835,5 +835,7 @@
   "Locked “{}”": "Đã khóa “{}”",
   "Could not lock “{}”: {}": "Không thể khóa “{}”: {}",
   "The drive is locked": "Ổ đĩa đang bị khóa",
-  "It holds no filesystem that can be mounted": "Không có hệ thống tệp nào để gắn kết"
+  "It holds no filesystem that can be mounted": "Không có hệ thống tệp nào để gắn kết",
+  "Split view": "Chia đôi khung nhìn",
+  "Switch pane": "Chuyển khung"
 }

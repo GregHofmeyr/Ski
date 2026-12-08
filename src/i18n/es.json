@@ -835,5 +835,7 @@
   "Locked “{}”": "«{}» bloqueada",
   "Could not lock “{}”: {}": "No se pudo bloquear «{}»: {}",
   "The drive is locked": "La unidad está bloqueada",
-  "It holds no filesystem that can be mounted": "No contiene ningún sistema de archivos que se pueda montar"
+  "It holds no filesystem that can be mounted": "No contiene ningún sistema de archivos que se pueda montar",
+  "Split view": "Vista dividida",
+  "Switch pane": "Cambiar de panel"
 }
