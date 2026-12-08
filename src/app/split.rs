@@ -22,6 +22,11 @@ pub(super) fn pane_scroll_id(pane_id: u64) -> egui::Id {
     pane_ui_id(pane_id).with(egui::IdSalt::new(("files_scroll", pane_id)))
 }
 
+/// F1 to F35: keys that type nothing, so they can switch panes from a text field.
+fn is_function_key(key: egui::Key) -> bool {
+    key.name().strip_prefix('F').is_some_and(|n| n.parse::<u8>().is_ok())
+}
+
 /// Which click landed on the pane that is not focused.
 pub(super) enum PaneClick {
     Primary(egui::Modifiers),
@@ -119,7 +124,7 @@ impl SkiApp {
             // The focused side keeps the tab's own id, so its scroll position survives splitting
             let (partner_id, live_id) = (self.next_tab_id, self.tabs[self.active_tab].id);
             self.next_tab_id += 1;
-            self.tabs[self.active_tab].split = Some(Split { partner, partner_id, live_id, focused_right: false, ratio: 0.5, partner_rect: egui::Rect::NOTHING, partner_rows: Vec::new(), partner_read: None, partner_unreadable: false });
+            self.tabs[self.active_tab].split = Some(Split { partner, partner_id, live_id, focused_right: false, ratio: 0.5, partner_rect: egui::Rect::NOTHING, partner_rows: Vec::new(), partner_read: None, partner_unreadable: self.error_message.is_some() });
         }
         self.resync_watch();
     }
@@ -168,9 +173,13 @@ impl SkiApp {
     /// Focus the other side: the two swap places the way tabs do when switched.
     pub(super) fn focus_other_pane(&mut self) {
         let Some(mut split) = self.tabs[self.active_tab].split.take() else { return };
-        split.partner_unreadable = self.error_message.is_some();
+        let was_unreadable = std::mem::replace(&mut split.partner_unreadable, self.error_message.is_some());
         let live = self.take_tab_state();
-        let shown = std::mem::replace(&mut split.partner, live);
+        let mut shown = std::mem::replace(&mut split.partner, live);
+        // Read again rather than shown as an empty folder, so the focused pane says why
+        if was_unreadable {
+            shown.items = None;
+        }
         std::mem::swap(&mut split.live_id, &mut split.partner_id);
         split.focused_right = !split.focused_right;
         self.tabs[self.active_tab].split = Some(split);
@@ -344,10 +353,11 @@ impl SkiApp {
                 }
                 if mods.command || mods.shift {
                     self.focus_other_pane();
-                    if let Some(idx) = self.items.iter().position(|i| i.path == item.path) {
-                        return self.click_select(idx, mods);
+                    match self.items.iter().position(|i| i.path == item.path) {
+                        Some(idx) => self.click_select(idx, mods),
+                        None => self.select_path(&item.path),
                     }
-                    return self.select_path(&item.path);
+                    return self.keep_clicked_selection();
                 }
                 self.focus_partner_selecting(Some(item.path));
             }
@@ -359,10 +369,15 @@ impl SkiApp {
         self.focus_other_pane();
         if let Some(path) = path {
             self.select_path(&path);
-            // A re-read under way would bring back the selection the pane had before the click
-            if self.restore_selection.is_some() {
-                self.restore_selection = Some((vec![path.clone()], Some(path), false));
-            }
+            self.keep_clicked_selection();
+        }
+    }
+
+    /// A re-read under way would bring back the selection the pane had before the click: it keeps
+    /// what the click selected instead.
+    fn keep_clicked_selection(&mut self) {
+        if self.restore_selection.is_some() {
+            self.keep_selection_through_reload();
         }
     }
 
@@ -402,9 +417,10 @@ impl SkiApp {
     }
 
     /// Take the Switch pane keys out of the input before egui sees them, so egui doesn't move the
-    /// keyboard focus with Tab; they are acted on in `handle_split_keys`. Only while a split tab is on
-    /// screen and nothing (a text field, a button reached with Tab, a dialog or menu) has the keyboard.
-    /// The path and search fields count from the frame they open, before egui hands them the focus.
+    /// keyboard focus with Tab; they are acted on in `act_on_switch_pane`. Only while a split tab is on
+    /// screen in the main window and no dialog, menu or popup is open. While something has the keyboard
+    /// (a text field, a button reached with Tab) only a function key such as F6 is taken; the path and
+    /// search fields count from the frame they open, before egui hands them the focus.
     pub(super) fn intercept_switch_pane(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         // The hook sees every window's input: only the main window's Tab is ours
         if raw.viewport_id != egui::ViewportId::ROOT {
@@ -422,11 +438,11 @@ impl SkiApp {
         let mut taken = false;
         raw.events.retain(|event| {
             let egui::Event::Key { key, pressed, modifiers, .. } = event else { return true };
-            // Tab belongs to whatever is being typed in; other keys (F6) switch from anywhere.
+            // While typing, only a function key (F6) switches: Tab and anything else is typed.
             // A bare Tab binding takes Shift+Tab too: with two panes, back is the same as forward
             let ours = keys.iter().any(|(k, m)| {
                 let shift_ok = modifiers.shift == m.shift || (*k == egui::Key::Tab && m.is_none());
-                k == key && modifiers.command == m.command && modifiers.alt == m.alt && shift_ok && !(typing && *key == egui::Key::Tab)
+                k == key && modifiers.command == m.command && modifiers.alt == m.alt && shift_ok && (!typing || is_function_key(*key))
             });
             taken |= ours && *pressed;
             !ours
@@ -434,18 +450,23 @@ impl SkiApp {
         self.switch_pane_pending |= taken;
     }
 
+    /// Switch panes if the Switch pane key was pressed this frame. True when it did.
+    pub(super) fn act_on_switch_pane(&mut self, ctx: &egui::Context) -> bool {
+        if !std::mem::take(&mut self.switch_pane_pending) || !self.is_split() {
+            return false;
+        }
+        // A field being typed in belongs to the pane being left
+        self.is_editing_path = false;
+        if let Some(id) = ctx.memory(|m| m.focused()) {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
+        self.focus_other_pane();
+        true
+    }
+
     /// Split view's keys, from the keyboard handler: toggle the split, and switch panes. True when one acted.
     pub(super) fn handle_split_keys(&mut self, ctx: &egui::Context) -> bool {
-        let mut acted = false;
-        if std::mem::take(&mut self.switch_pane_pending) && self.is_split() {
-            // A field being typed in belongs to the pane being left
-            self.is_editing_path = false;
-            if let Some(id) = ctx.memory(|m| m.focused()) {
-                ctx.memory_mut(|m| m.surrender_focus(id));
-            }
-            self.focus_other_pane();
-            acted = true;
-        }
+        let mut acted = self.act_on_switch_pane(ctx);
         if !self.picking() && self.is_act_pressed(ctx, crate::keymap::Action::ToggleSplit) {
             self.toggle_split();
             acted = true;
@@ -874,6 +895,96 @@ mod tests {
         app.click_partner(&ctx, PaneClick::Middle, inner, pos);
         assert_eq!(app.tabs.len(), 2);
         assert_eq!(app.current_path, base.join("a/inner"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn f6_switches_through_the_key_handler_while_a_text_field_has_focus() {
+        let (mut app, base) = split_app("f6_handler");
+        let ctx = app.ctx.clone();
+        app.toggle_split();
+        let mut text = String::new();
+        for pending in [false, false, true] {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.text_edit_singleline(&mut text).request_focus();
+                if pending {
+                    app.switch_pane_pending = true;
+                    app.handle_keyboard_inputs(ui.ctx());
+                }
+            });
+            out.textures_delta.clear();
+        }
+        assert!(app.tabs[app.active_tab].split.as_ref().unwrap().focused_right, "F6 switched with a text field focused");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_rebound_switch_key_stays_out_of_text_fields() {
+        let (mut app, base) = split_app("rebound");
+        let ctx = app.ctx.clone();
+        app.toggle_split();
+        app.settings.keybinds.insert("switch_pane".into(), vec!["S".into(), "F6".into()]);
+        app.is_editing_path = true;
+        let mut raw = egui::RawInput { events: vec![key_event(egui::Key::S, true), key_event(egui::Key::F6, true)], ..Default::default() };
+        app.intercept_switch_pane(&ctx, &mut raw);
+        assert_eq!(raw.events.len(), 1, "S is typed, F6 is taken");
+        assert!(matches!(raw.events[0], egui::Event::Key { key: egui::Key::S, .. }));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A folder this user can't list, or `None` when running as root, who can.
+    fn unreadable_dir(base: &Path) -> Option<PathBuf> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = base.join("locked");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::read_dir(&dir).is_err().then_some(dir)
+    }
+
+    fn unlock(dir: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
+    }
+
+    #[test]
+    fn unreadable_folder_says_so_in_either_pane() {
+        let (mut app, base) = split_app("unreadable_both");
+        let Some(locked) = unreadable_dir(&base) else { return };
+        show(&mut app, locked.clone());
+        assert!(app.error_message.is_some());
+        app.toggle_split();
+        assert_eq!(app.partner_placeholder().map(|(_, t)| t), Some(tr("This folder can't be opened")), "split from it");
+
+        // Focused again, it is read again and says why it is empty
+        show(&mut app, base.join("a"));
+        app.focus_other_pane();
+        for _ in 0..400 {
+            if app.error_message.is_some() {
+                break;
+            }
+            app.poll_reload();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(app.current_path, locked);
+        assert!(app.error_message.is_some(), "the focused pane shows the error, not an empty folder");
+        unlock(&locked);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ctrl_click_on_a_stale_partner_survives_its_re_read() {
+        let (mut app, base) = split_app("stale_ctrl");
+        let ctx = app.ctx.clone();
+        app.toggle_split();
+        let split = app.tabs[app.active_tab].split.as_mut().unwrap();
+        split.partner.stale = true;
+        split.partner.selection = vec![base.join("a/inner")];
+        let file = split.partner.items.as_ref().unwrap().iter().find(|i| i.name == "file.txt").cloned();
+        app.click_partner(&ctx, PaneClick::Primary(egui::Modifiers::COMMAND), file, egui::pos2(900.0, 100.0));
+        app.reload_items();
+        let mut picked = app.selected_paths();
+        picked.sort();
+        assert_eq!(picked, vec![base.join("a/file.txt"), base.join("a/inner")]);
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -157,10 +157,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn record_leaves_the_real_history_alone_under_test() {
-        let before = history_file().and_then(|f| std::fs::read(f).ok());
+    fn record_writes_no_history_under_test() {
+        let data = std::env::temp_dir().join(format!("ski_recent_data_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let old = std::env::var_os("XDG_DATA_HOME");
+        // SAFETY: the suite runs with one test thread (see the upstream trash test's env race)
+        unsafe { std::env::set_var("XDG_DATA_HOME", &data) };
         record(std::path::Path::new("/tmp/ski_recent_probe"));
-        assert_eq!(history_file().and_then(|f| std::fs::read(f).ok()), before, "tests must not write the user's recent files");
+        let written = history_file().is_some_and(|f| f.exists());
+        match old {
+            Some(v) => unsafe { std::env::set_var("XDG_DATA_HOME", v) },
+            None => unsafe { std::env::remove_var("XDG_DATA_HOME") },
+        }
+        let _ = std::fs::remove_dir_all(&data);
+        assert!(!written, "tests must not write a recent-files history");
     }
 
     #[test]

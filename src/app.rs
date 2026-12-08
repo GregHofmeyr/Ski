@@ -2152,6 +2152,10 @@ impl SkiApp {
             self.go_forward();
         }
         self.handle_drops(ctx);
+        // F6 switches panes even from a text field (Tab never reaches here then; see intercept_switch_pane)
+        if self.act_on_switch_pane(ctx) {
+            return;
+        }
 
         if ctx.egui_wants_keyboard_input() {
             // Down leaves the search field for the results, where every arrow walks them as in a folder;
