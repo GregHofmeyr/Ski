@@ -25,6 +25,7 @@ mod quick_look;
 mod swipe;
 mod watching;
 mod tabs;
+mod split;
 use swipe::{Swipe, SwipeDetector};
 use tabs::TabSlot;
 use network_ui::OpenIn;
@@ -735,6 +736,8 @@ pub struct SkiApp {
     // Tabs: the one on screen is the app itself, the others are parked in their slot
     tabs: Vec<TabSlot>,
     active_tab: usize,
+    /// The parked side of a split is being drawn, so ids and scroll positions are its own.
+    split_drawing_partner: bool,
     /// Tabs that were closed with the place they had, the latest last, for "Reopen closed tab".
     closed_tabs: Vec<(usize, tabs::TabState)>,
     next_tab_id: u64,
@@ -889,6 +892,7 @@ impl SkiApp {
             capturing_key: false,
             tabs: vec![TabSlot::live(0)],
             active_tab: 0,
+            split_drawing_partner: false,
             closed_tabs: Vec::new(),
             next_tab_id: 1,
             tab_enter: None,

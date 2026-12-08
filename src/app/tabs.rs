@@ -5,9 +5,9 @@ use crate::fs::search::Search;
 
 /// Everything that belongs to one tab: where it is, what is selected, its history and its search.
 pub(super) struct TabState {
-    current_path: PathBuf,
-    selection: Vec<PathBuf>,
-    focus: Option<PathBuf>,
+    pub(super) current_path: PathBuf,
+    pub(super) selection: Vec<PathBuf>,
+    pub(super) focus: Option<PathBuf>,
     back_history: Vec<PathBuf>,
     forward_history: Vec<PathBuf>,
     search_query: String,
@@ -20,12 +20,12 @@ pub(super) struct TabState {
     /// The listing may have missed changes (events were lost, a read was under way): read it again on return.
     pub(super) stale: bool,
     /// The settings the listing was made with; if they changed meanwhile it is read again.
-    show_hidden: bool,
-    folders_first: bool,
+    pub(super) show_hidden: bool,
+    pub(super) folders_first: bool,
 }
 
 impl TabState {
-    fn fresh(path: PathBuf, sort_by: SortBy, sort_order: SortOrder) -> Self {
+    pub(super) fn fresh(path: PathBuf, sort_by: SortBy, sort_order: SortOrder) -> Self {
         Self {
             current_path: path,
             selection: Vec::new(),
@@ -61,11 +61,13 @@ pub(super) struct TabSlot {
     pub id: u64,
     /// `None` for the tab on screen, whose state is in the app itself.
     pub(super) saved: Option<TabState>,
+    /// The other side of a split tab, parked; `None` when the tab shows one folder.
+    pub(super) split: Option<super::split::Split>,
 }
 
 impl TabSlot {
     pub fn live(id: u64) -> Self {
-        Self { id, saved: None }
+        Self { id, saved: None, split: None }
     }
 }
 
@@ -86,7 +88,7 @@ impl TabState {
 
 impl SkiApp {
     /// Park the tab on screen so another can take its place.
-    fn take_tab_state(&mut self) -> TabState {
+    pub(super) fn take_tab_state(&mut self) -> TabState {
         self.search.cancel();
         // A listing that is still being read is nothing to keep; one that is being read again may miss what that read finds
         let keep = self.search_query.trim().is_empty() && !self.in_recent() && !self.loading;
@@ -111,7 +113,7 @@ impl SkiApp {
 
     /// Show a parked tab: its listing is shown as it is (the monitor kept it current) and read again
     /// in the background only if it may have missed something. A tab with no listing is read now.
-    fn put_tab_state(&mut self, state: TabState) {
+    pub(super) fn put_tab_state(&mut self, state: TabState) {
         self.current_path = state.current_path;
         self.back_history = state.back_history;
         self.forward_history = state.forward_history;
@@ -239,7 +241,7 @@ impl SkiApp {
     }
 
     /// `new_tab`, with the choice of listing the folder in Recent; a restored session is not a visit.
-    fn open_tab(&mut self, path: PathBuf, record: bool) {
+    pub(super) fn open_tab(&mut self, path: PathBuf, record: bool) {
         let path = if is_virtual(&path) { path } else { path.canonicalize().unwrap_or(path) };
         let state = self.take_tab_state();
         self.tabs[self.active_tab].saved = Some(state);
