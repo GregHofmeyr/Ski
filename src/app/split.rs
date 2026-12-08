@@ -294,9 +294,18 @@ impl SkiApp {
                 let (idx, _) = split.partner_rows.iter().find(|(_, r)| r.contains(pos))?;
                 split.partner.items.as_ref()?.get(*idx).map(|i| i.path.clone())
             });
-            self.focus_other_pane();
-            if let Some(path) = under {
-                self.select_path(&path);
+            self.focus_partner_selecting(under);
+        }
+    }
+
+    /// Focus the pane that was not focused, selecting the item a click landed on.
+    pub(super) fn focus_partner_selecting(&mut self, path: Option<PathBuf>) {
+        self.focus_other_pane();
+        if let Some(path) = path {
+            self.select_path(&path);
+            // A re-read under way would bring back the selection the pane had before the click
+            if self.restore_selection.is_some() {
+                self.restore_selection = Some((vec![path.clone()], Some(path), false));
             }
         }
     }
@@ -756,6 +765,21 @@ mod tests {
         assert_eq!(split.live_id, tab_id);
         assert_ne!(split.partner_id, tab_id);
         assert!(split.partner.items.is_none(), "read again when shown");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn click_on_a_stale_partner_keeps_what_was_clicked() {
+        let (mut app, base) = split_app("stale_click");
+        app.toggle_split();
+        let file = base.join("a/file.txt");
+        let split = app.tabs[app.active_tab].split.as_mut().unwrap();
+        split.partner.stale = true;
+        split.partner.selection = vec![base.join("a/inner")];
+        app.focus_partner_selecting(Some(file.clone()));
+        // The re-read the stale listing asked for lands
+        app.reload_items();
+        assert_eq!(app.selected_paths(), vec![file]);
         let _ = std::fs::remove_dir_all(&base);
     }
 
