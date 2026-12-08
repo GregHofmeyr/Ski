@@ -74,6 +74,8 @@ pub(super) struct Split {
     pub(super) partner_rows: Vec<(usize, egui::Rect)>,
     /// The partner's folder being read in the background, when it had no listing or a stale one.
     partner_read: Option<(PathBuf, mpsc::Receiver<std::io::Result<Vec<FileItem>>>)>,
+    /// The partner's folder could not be read; its empty listing says so.
+    partner_unreadable: bool,
 }
 
 impl SkiApp {
@@ -99,7 +101,7 @@ impl SkiApp {
             // The focused side keeps the tab's own id, so its scroll position survives splitting
             let (partner_id, live_id) = (self.next_tab_id, self.tabs[self.active_tab].id);
             self.next_tab_id += 1;
-            self.tabs[self.active_tab].split = Some(Split { partner, partner_id, live_id, focused_right: false, ratio: 0.5, partner_rect: egui::Rect::NOTHING, partner_rows: Vec::new(), partner_read: None });
+            self.tabs[self.active_tab].split = Some(Split { partner, partner_id, live_id, focused_right: false, ratio: 0.5, partner_rect: egui::Rect::NOTHING, partner_rows: Vec::new(), partner_read: None, partner_unreadable: false });
         }
         self.resync_watch();
     }
@@ -148,6 +150,7 @@ impl SkiApp {
     /// Focus the other side: the two swap places the way tabs do when switched.
     pub(super) fn focus_other_pane(&mut self) {
         let Some(mut split) = self.tabs[self.active_tab].split.take() else { return };
+        split.partner_unreadable = self.error_message.is_some();
         let live = self.take_tab_state();
         let shown = std::mem::replace(&mut split.partner, live);
         std::mem::swap(&mut split.live_id, &mut split.partner_id);
@@ -170,7 +173,8 @@ impl SkiApp {
                     let current = *path == split.partner.current_path;
                     split.partner_read = None;
                     if current {
-                        // A folder that can't be read shows as empty rather than being read again every frame
+                        // A folder that can't be read shows as such rather than being read again every frame
+                        split.partner_unreadable = listing.is_err();
                         split.partner.items = Some(listing.unwrap_or_default());
                         split.partner.stale = false;
                         split.partner.show_hidden = show_hidden;
@@ -234,7 +238,8 @@ impl SkiApp {
         let Some(split) = self.tabs[tab].split.as_mut() else { return };
         split.partner_rect = rect;
         let partner_id = split.partner_id;
-        let shows_listing = split.partner.items.is_some() && split.partner.search_query.trim().is_empty();
+        let placeholder = self.partner_placeholder();
+        let Some(split) = self.tabs[tab].split.as_mut() else { return };
         // The wheel scrolls it where it is; the child is disabled, so its scroll area would not
         let wheel = ui.input(|i| i.smooth_scroll_delta.y);
         if wheel != 0.0 && ui.rect_contains_pointer(rect) {
@@ -243,7 +248,7 @@ impl SkiApp {
         }
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).scope_id(pane_ui_id(partner_id)));
         child.disable();
-        if shows_listing {
+        if placeholder.is_none() {
             let saved = self.lend_view_to_partner();
             self.split_drawing_partner = true;
             match self.view_mode {
@@ -254,7 +259,8 @@ impl SkiApp {
             self.take_view_back(saved);
         } else {
             let theme = self.theme;
-            material::empty_state(&mut child, &theme, icons::FOLDER, tr("Click to show"), None);
+            let (icon, text) = placeholder.unwrap_or((icons::FOLDER, ""));
+            material::empty_state(&mut child, &theme, icon, text, None);
             if let Some(split) = self.tabs[tab].split.as_mut() {
                 split.partner_rows.clear();
             }
@@ -281,6 +287,23 @@ impl SkiApp {
             if let Some(path) = under {
                 self.select_path(&path);
             }
+        }
+    }
+
+    /// What the pane that is not focused shows in place of a listing, if anything: search results and
+    /// folders not read yet wait for a click, a folder being read says so, as do empty and unreadable ones.
+    pub(super) fn partner_placeholder(&self) -> Option<(&'static str, &'static str)> {
+        let split = self.tabs[self.active_tab].split.as_ref()?;
+        let partner = &split.partner;
+        if !partner.search_query.trim().is_empty() {
+            return Some((icons::FOLDER, tr("Click to show")));
+        }
+        match &partner.items {
+            None if split.partner_read.is_some() => Some((icons::FOLDER, tr("Loading…"))),
+            None => Some((icons::FOLDER, tr("Click to show"))),
+            Some(_) if split.partner_unreadable => Some((icons::INFO, tr("This folder can't be opened"))),
+            Some(items) if items.is_empty() => Some((icons::FOLDER, tr("This folder is empty"))),
+            Some(_) => None,
         }
     }
 
@@ -603,6 +626,51 @@ mod tests {
         assert!(app.drag_select.is_some(), "a rubber band is being drawn");
         let fade = material::animate_for(&ctx, egui::Id::unique("rubberband_fade"), true, material::ANIM_FAST);
         assert!(fade > 0.5, "the rubber band has faded in, got {fade}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn partner_placeholder_says_what_the_pane_shows() {
+        let (mut app, base) = split_app("placeholder");
+        app.toggle_split();
+        let says = |app: &SkiApp| app.partner_placeholder().map(|(_, text)| text);
+        assert_eq!(says(&app), None, "a listing is drawn");
+
+        let split = app.tabs[app.active_tab].split.as_mut().unwrap();
+        split.partner.items = None;
+        assert_eq!(says(&app), Some(tr("Click to show")), "not read yet");
+        let (_tx, rx) = mpsc::channel();
+        app.tabs[app.active_tab].split.as_mut().unwrap().partner_read = Some((base.join("a"), rx));
+        assert_eq!(says(&app), Some(tr("Loading…")), "being read");
+
+        let split = app.tabs[app.active_tab].split.as_mut().unwrap();
+        split.partner_read = None;
+        split.partner.items = Some(Vec::new());
+        assert_eq!(says(&app), Some(tr("This folder is empty")));
+        app.tabs[app.active_tab].split.as_mut().unwrap().partner_unreadable = true;
+        assert_eq!(says(&app), Some(tr("This folder can't be opened")));
+
+        let split = app.tabs[app.active_tab].split.as_mut().unwrap();
+        split.partner_unreadable = false;
+        split.partner.items = Some(vec![]);
+        split.partner.search_query = "x".into();
+        assert_eq!(says(&app), Some(tr("Click to show")), "search results are read when focused");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unreadable_partner_folder_is_marked() {
+        let (mut app, base) = split_app("unreadable");
+        app.toggle_split();
+        let (tx, rx) = mpsc::channel();
+        let split = app.tabs[app.active_tab].split.as_mut().unwrap();
+        split.partner.items = None;
+        split.partner_read = Some((split.partner.current_path.clone(), rx));
+        tx.send(Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))).unwrap();
+        app.poll_partner_listing();
+        let split = app.tabs[app.active_tab].split.as_ref().unwrap();
+        assert!(split.partner_unreadable);
+        assert_eq!(split.partner.items.as_deref().map(<[FileItem]>::len), Some(0));
         let _ = std::fs::remove_dir_all(&base);
     }
 
