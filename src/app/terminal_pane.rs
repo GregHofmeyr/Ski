@@ -853,6 +853,23 @@ mod tests {
     }
 
     #[test]
+    fn the_first_key_after_switching_back_reaches_the_terminal() {
+        let (mut app, base) = app_in("first_key");
+        app.toggle_terminal();
+        for _ in 0..3 {
+            frame(&mut app, vec![]);
+        }
+        frame(&mut app, vec![key(egui::Key::F6, egui::Modifiers::NONE)]);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![key(egui::Key::F6, egui::Modifiers::NONE)]);
+        frame(&mut app, vec![egui::Event::Text("Q".into())]);
+        frame(&mut app, vec![egui::Event::Text("R".into()), key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        let term = app.tabs[app.active_tab].split.as_mut().unwrap().terminal.as_mut().unwrap();
+        assert!(wait_for_text(&mut term.backend, "QR", 2), "got: {:?}", screen_text(&mut term.backend).trim());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn ski_shortcuts_stay_quiet_while_typing_in_the_terminal() {
         let (mut app, base) = app_in("quiet");
         std::fs::write(base.join("a/file.txt"), "x").unwrap();
