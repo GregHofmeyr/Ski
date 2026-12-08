@@ -7,6 +7,7 @@ license = "MIT"
 repository = "https://github.com/ilyamiro/Ski"
 
 [dependencies]
+egui_term = { path = "vendor/egui_term" }
 dirs = "7.0.0"
 # The defaults without "clipboard": egui's clipboard makes a Wayland data device of its own, and
 # Hyprland sends drags only to a program's first one; wayland_dnd.rs carries the clipboard instead

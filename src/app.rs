@@ -26,6 +26,7 @@ mod swipe;
 mod watching;
 mod tabs;
 mod split;
+mod terminal_pane;
 use swipe::{Swipe, SwipeDetector};
 use tabs::TabSlot;
 use network_ui::OpenIn;
