@@ -212,7 +212,7 @@ impl SkiApp {
 
     /// Bring back the tab that was closed last.
     pub(super) fn reopen_tab(&mut self) {
-        while let Some((index, state)) = self.closed_tabs.pop() {
+        while let Some((index, state, split)) = self.closed_tabs.pop() {
             if !state.current_path.is_dir() {
                 continue;
             }
@@ -225,6 +225,9 @@ impl SkiApp {
             self.active_tab = at;
             recent::record(&state.current_path);
             self.put_tab_state(state);
+            if let Some(split) = split {
+                self.reattach_split(split);
+            }
             self.tab_enter = Some(id);
             return;
         }
@@ -268,10 +271,11 @@ impl SkiApp {
         }
         // The tab on screen has no parked state; its fields are about to be replaced by a neighbour's
         let closing = if idx == self.active_tab { Some(self.take_tab_state()) } else { self.tabs[idx].saved.take() };
+        let split = self.tabs[idx].split.take().map(super::split::Split::closed);
         if let Some(mut closing) = closing.filter(|s| !is_virtual(&s.current_path)) {
             // Nothing watches a closed tab, so what it listed goes stale
             closing.items = None;
-            self.closed_tabs.push((idx, closing));
+            self.closed_tabs.push((idx, closing, split));
             if self.closed_tabs.len() > CLOSED_TABS_KEPT {
                 self.closed_tabs.remove(0);
             }

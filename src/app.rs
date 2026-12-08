@@ -745,7 +745,7 @@ pub struct SkiApp {
     /// A Switch pane key was taken from the input before egui could move the keyboard focus with it.
     switch_pane_pending: bool,
     /// Tabs that were closed with the place they had, the latest last, for "Reopen closed tab".
-    closed_tabs: Vec<(usize, tabs::TabState)>,
+    closed_tabs: Vec<(usize, tabs::TabState, Option<split::Split>)>,
     next_tab_id: u64,
     /// A tab that was just opened, so it grows in.
     tab_enter: Option<u64>,

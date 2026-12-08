@@ -22,6 +22,17 @@ pub(super) fn pane_scroll_id(pane_id: u64) -> egui::Id {
     pane_ui_id(pane_id).with(egui::IdSalt::new(("files_scroll", pane_id)))
 }
 
+impl Split {
+    /// The split of a tab being closed, kept to reopen it: nothing watches it, so its listing goes.
+    pub(super) fn closed(mut self) -> Self {
+        self.partner.items = None;
+        self.partner_read = None;
+        self.partner_rows.clear();
+        self.partner_unreadable = false;
+        self
+    }
+}
+
 /// The file list's scroll area, scrolled to `scroll_to` when a wheel over the pane that is not
 /// focused moved it.
 pub(super) fn files_scroll_area(salt: (&'static str, u64), scroll_to: Option<f32>) -> egui::ScrollArea {
@@ -288,6 +299,19 @@ impl SkiApp {
                 self.select_path(&path);
             }
         }
+    }
+
+    /// Split a reopened tab again as it was closed, unless the partner's folder is gone. It gets
+    /// fresh pane ids: the focused side the tab's own, like any split.
+    pub(super) fn reattach_split(&mut self, mut split: Split) {
+        if !split.partner.current_path.is_dir() {
+            return;
+        }
+        split.live_id = self.tabs[self.active_tab].id;
+        split.partner_id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs[self.active_tab].split = Some(split);
+        self.resync_watch();
     }
 
     /// What the pane that is not focused shows in place of a listing, if anything: search results and
@@ -706,6 +730,32 @@ mod tests {
         app.handle_split_keys(&ctx);
         assert_ne!(app.tabs[app.active_tab].split.as_ref().unwrap().focused_right, before);
         assert!(!app.is_editing_path, "switching leaves the path field");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reopened_tab_comes_back_split() {
+        let (mut app, base) = split_app("reopen");
+        let ctx = app.ctx.clone();
+        app.new_tab(base.join("a"));
+        app.toggle_split();
+        app.focus_other_pane();
+        show(&mut app, base.join("b"));
+        app.tabs[1].split.as_mut().unwrap().ratio = 0.35;
+        app.close_tab(&ctx, 1);
+        assert_eq!(app.tabs.len(), 1);
+        assert!(!app.is_split(), "the split left with its tab");
+
+        app.reopen_tab();
+        assert_eq!(app.current_path, base.join("b"));
+        let tab_id = app.tabs[app.active_tab].id;
+        let split = app.tabs[app.active_tab].split.as_ref().expect("reopened split");
+        assert_eq!(split.partner.current_path, base.join("a"));
+        assert!(split.focused_right);
+        assert_eq!(split.ratio, 0.35);
+        assert_eq!(split.live_id, tab_id);
+        assert_ne!(split.partner_id, tab_id);
+        assert!(split.partner.items.is_none(), "read again when shown");
         let _ = std::fs::remove_dir_all(&base);
     }
 
