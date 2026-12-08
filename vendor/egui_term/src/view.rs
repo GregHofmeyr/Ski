@@ -131,7 +131,15 @@ impl<'a> TerminalView<'a> {
 
     fn focus(self, layout: &Response) -> Self {
         if self.has_focus {
-            layout.request_focus();
+            // Ski patch: never take the keyboard from another widget (a text field the user clicked);
+            // the app decides when the terminal has it. Escape, Tab and arrows stay the terminal's.
+            let id = layout.id;
+            layout.ctx.memory_mut(|m| {
+                if m.focused().is_none_or(|f| f == id) {
+                    m.request_focus(id);
+                    m.set_focus_lock_filter(id, egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true });
+                }
+            });
         } else {
             layout.surrender_focus();
         }
@@ -363,6 +371,17 @@ impl<'a> TerminalView<'a> {
     }
 }
 
+/// Pasted text as the shell wants it: wrapped in bracketed-paste markers when the shell asked for
+/// them (zsh does), so pasted lines wait for Enter; an ESC inside could end the bracket early, so it goes.
+fn paste_bytes(text: &str, backend: &TerminalBackend) -> Vec<u8> {
+    if backend.last_content().terminal_mode.contains(TermMode::BRACKETED_PASTE) {
+        let clean = text.replace('\x1b', "");
+        format!("\x1b[200~{clean}\x1b[201~").into_bytes()
+    } else {
+        text.as_bytes().to_vec()
+    }
+}
+
 fn process_keyboard_event(
     event: egui::Event,
     backend: &TerminalBackend,
@@ -373,34 +392,9 @@ fn process_keyboard_event(
         egui::Event::Text(text) => {
             process_text_event(&text, modifiers, backend, bindings_layout)
         },
-        egui::Event::Paste(text) => InputAction::BackendCall(
-            #[cfg(not(any(target_os = "ios", target_os = "macos")))]
-            if modifiers.contains(Modifiers::COMMAND | Modifiers::SHIFT) {
-                BackendCommand::Write(text.as_bytes().to_vec())
-            } else {
-                // Hotfix - Send ^V when there's not selection on view.
-                BackendCommand::Write([0x16].to_vec())
-            },
-            #[cfg(any(target_os = "ios", target_os = "macos"))]
-            {
-                BackendCommand::Write(text.as_bytes().to_vec())
-            },
-        ),
-        egui::Event::Copy => {
-            #[cfg(not(any(target_os = "ios", target_os = "macos")))]
-            if modifiers.contains(Modifiers::COMMAND | Modifiers::SHIFT) {
-                let content = backend.selectable_content();
-                InputAction::WriteToClipboard(content)
-            } else {
-                // Hotfix - Send ^C when there's not selection on view.
-                InputAction::BackendCall(BackendCommand::Write([0x3].to_vec()))
-            }
-            #[cfg(any(target_os = "ios", target_os = "macos"))]
-            {
-                let content = backend.selectable_content();
-                InputAction::WriteToClipboard(content)
-            }
-        },
+        // Ski patch: Ski decides which keys paste and copy (its raw input hook), so these always do
+        egui::Event::Paste(text) => InputAction::BackendCall(BackendCommand::Write(paste_bytes(&text, backend))),
+        egui::Event::Copy => InputAction::WriteToClipboard(backend.selectable_content()),
         egui::Event::Key {
             key,
             pressed,

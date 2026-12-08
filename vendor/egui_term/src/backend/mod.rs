@@ -141,6 +141,8 @@ pub struct TerminalBackend {
     size: TerminalSize,
     notifier: Notifier,
     last_content: RenderableContent,
+    /// Ski patch: whether the app shows this terminal; only a shown one repaints on output.
+    visible: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl TerminalBackend {
@@ -188,16 +190,23 @@ impl TerminalBackend {
         let pty_notifier = Notifier(pty_event_loop.channel());
         let url_regex = RegexSearch::new(r#"(ipfs:|ipns:|magnet:|mailto:|gemini://|gopher://|https://|http://|news:|file://|git://|ssh:|ftp://)[^\u{0000}-\u{001F}\u{007F}-\u{009F}<>"\s{-}\^⟨⟩`]+"#).unwrap();
         let _pty_event_loop_thread = pty_event_loop.spawn();
+        let visible = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let shown = visible.clone();
         let _pty_event_subscription = std::thread::Builder::new()
             .name(format!("pty_event_subscription_{}", id))
             .spawn(move || loop {
                 // Ski patch: end quietly once either side is gone instead of panicking or spinning
                 let Ok(event) = event_receiver.recv() else { break };
                 {
-                    if pty_event_proxy_sender.send((id, event.clone())).is_err() {
+                    // Ski patch: the app only needs to hear that the shell ended (a Wakeup per read
+                    // would pile up in a terminal nobody polls), and only a shown terminal repaints
+                    let ended = matches!(event, Event::Exit | Event::ChildExit(_));
+                    if ended && pty_event_proxy_sender.send((id, event.clone())).is_err() {
                         break;
                     }
-                    app_context.clone().request_repaint();
+                    if ended || shown.load(std::sync::atomic::Ordering::Relaxed) {
+                        app_context.request_repaint();
+                    }
                     match event {
                         Event::Exit => break,
                         Event::PtyWrite(pty) => pty_notifier.notify(pty.into_bytes()),
@@ -214,6 +223,7 @@ impl TerminalBackend {
             size: terminal_size,
             notifier,
             last_content: initial_content,
+            visible,
         })
     }
 
@@ -289,6 +299,11 @@ impl TerminalBackend {
         self.last_content.terminal_mode = *terminal.mode();
         self.last_content.terminal_size = self.size;
         self.last_content()
+    }
+
+    /// Ski patch: a terminal the app doesn't show doesn't repaint the window on output.
+    pub fn set_visible(&self, visible: bool) {
+        self.visible.store(visible, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn last_content(&self) -> &RenderableContent {

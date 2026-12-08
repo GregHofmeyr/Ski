@@ -2167,6 +2167,10 @@ impl SkiApp {
             self.toggle_terminal();
             return;
         }
+        // Every other key is the shell's
+        if self.terminal_has_keyboard() {
+            return;
+        }
 
         if ctx.egui_wants_keyboard_input() {
             // Down leaves the search field for the results, where every arrow walks them as in a folder;

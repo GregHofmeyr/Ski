@@ -20,14 +20,19 @@ pub(super) fn zshrc() -> &'static str {
     r#"# Written by Ski for its in-app terminal; your own .zshrc is sourced below.
 ZDOTDIR="${SKI_USER_ZDOTDIR:-${SKI_REAL_HOME:-$HOME}}"
 [[ -r "$ZDOTDIR/.zshrc" ]] && source "$ZDOTDIR/.zshrc"
-setopt HIST_IGNORE_SPACE
 if [[ -n "$SKI_CD_FIFO" && -p "$SKI_CD_FIFO" ]]; then
   exec {_ski_cd_fd}<>"$SKI_CD_FIFO"
   _ski_cd_widget() {
     local dir
     IFS= read -r -u $_ski_cd_fd dir || return
     [[ -z $BUFFER && -d $dir ]] || return
-    builtin cd -- "$dir" && zle reset-prompt
+    builtin cd -- "$dir" || return
+    # Prompts built in precmd (powerlevel10k, vcs_info) show the new folder too
+    local f
+    for f in precmd $precmd_functions; do
+      (( $+functions[$f] )) && $f
+    done
+    zle reset-prompt
   }
   zle -N _ski_cd_widget
   _ski_cd_ready() { zle _ski_cd_widget }
@@ -50,8 +55,51 @@ unset _ski_zdotdir
 "#
 }
 
-fn runtime_dir() -> PathBuf {
-    dirs::runtime_dir().unwrap_or_else(std::env::temp_dir).join("ski")
+/// A folder only this user can reach, made if missing: a link, another owner or access for others
+/// means someone else could change what the shell sources, so it is refused.
+fn private_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+    let meta = std::fs::symlink_metadata(dir)?;
+    // SAFETY: geteuid has no preconditions
+    let mine = meta.uid() == unsafe { libc::geteuid() };
+    let mode = meta.permissions().mode();
+    // Readable by others but writable only by us (as older Skis made it): nothing could have been planted, so tighten it
+    if meta.is_dir() && mine && mode & 0o077 != 0 && mode & 0o022 == 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        return Ok(());
+    }
+    if !meta.is_dir() || !mine || mode & 0o077 != 0 {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("{} is not private", dir.display())));
+    }
+    Ok(())
+}
+
+/// Write `contents` to `path` through a fresh file renamed into place, so a link planted at
+/// `path` is replaced rather than followed, and another Ski never reads half a file.
+fn write_atomic(path: &Path, contents: &str) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
+    file.write_all(contents.as_bytes())?;
+    std::fs::rename(&tmp, path)
+}
+
+/// Ski's folder under `base` (the user's runtime folder), private, holding the zsh files it starts
+/// shells with. Errors when it can't be made private; the shell then starts without them.
+pub(super) fn prepare_zdotdir(base: &Path) -> io::Result<PathBuf> {
+    let dir = base.join("ski");
+    private_dir(&dir)?;
+    private_dir(&dir.join("zsh"))?;
+    write_atomic(&dir.join("zsh/.zshrc"), zshrc())?;
+    write_atomic(&dir.join("zsh/.zshenv"), zshenv())?;
+    Ok(dir)
 }
 
 pub(super) struct TerminalPane {
@@ -63,6 +111,8 @@ pub(super) struct TerminalPane {
     last_sent: Option<PathBuf>,
     /// Shown at least once: the frame that opens it may still hold the key that opened it.
     drawn: bool,
+    /// The view's widget id, to tell its keyboard focus from another widget's.
+    widget_id: Option<egui::Id>,
 }
 
 impl TerminalPane {
@@ -83,12 +133,10 @@ impl TerminalPane {
     pub(super) fn spawn_shell(ctx: &egui::Context, id: u64, cwd: &Path, shell: &str, mut env: HashMap<String, String>) -> io::Result<Self> {
         let is_zsh = Path::new(shell).file_name().is_some_and(|n| n == "zsh");
         let mut follow = None;
-        if is_zsh {
-            let dir = runtime_dir();
+        // No private runtime folder (none set, or an administrator's window given the user's): a plain shell
+        let prepared = if is_zsh { dirs::runtime_dir().and_then(|base| prepare_zdotdir(&base).ok()) } else { None };
+        if let Some(dir) = prepared {
             let zdotdir = dir.join("zsh");
-            std::fs::create_dir_all(&zdotdir)?;
-            std::fs::write(zdotdir.join(".zshrc"), zshrc())?;
-            std::fs::write(zdotdir.join(".zshenv"), zshenv())?;
             let fifo = dir.join(format!("term-{}-{id}.fifo", std::process::id()));
             let _ = std::fs::remove_file(&fifo);
             let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).map_err(io::Error::other)?;
@@ -104,9 +152,13 @@ impl TerminalPane {
 
     fn start(ctx: &egui::Context, id: u64, cwd: &Path, shell: String, args: Vec<String>, env: HashMap<String, String>, follow: Option<PathBuf>) -> io::Result<Self> {
         let (tx, events) = mpsc::channel();
+        // Whatever terminal Ski was started from (or none, from the desktop), the shell talks to this one
+        let mut env = env;
+        env.insert("TERM".into(), "xterm-256color".into());
+        env.insert("COLORTERM".into(), "truecolor".into());
         let settings = egui_term::BackendSettings { shell, args, working_directory: Some(cwd.to_path_buf()), env };
         let backend = egui_term::TerminalBackend::new(id, ctx.clone(), tx, settings).map_err(io::Error::other)?;
-        Ok(Self { backend, events, follow, exited: false, last_sent: None, drawn: false })
+        Ok(Self { backend, events, follow, exited: false, last_sent: None, drawn: false, widget_id: None })
     }
 
     /// The shell's pid (it leads its own process group and session).
@@ -305,31 +357,42 @@ impl SkiApp {
         false
     }
 
-    /// The tab on screen shows a terminal and it has the keyboard.
+    /// The tab on screen shows a terminal and it has the keyboard: no dialog, menu or picker is up.
     pub(super) fn terminal_has_keyboard(&self) -> bool {
-        self.tabs[self.active_tab].split.as_ref().is_some_and(|s| s.terminal.is_some() && s.terminal_focused)
+        !self.overlay_open() && self.tabs[self.active_tab].split.as_ref().is_some_and(|s| s.terminal.is_some() && s.terminal_focused)
+    }
+
+    /// Something drawn over the panes that takes the keyboard while it's up.
+    fn overlay_open(&self) -> bool {
+        self.dialog.is_some() || self.menu.is_some() || self.jobs_popover || self.picker.is_some() || self.glyph_picker.is_some() || self.color_picker.is_some() || self.capturing_key
     }
 
     /// Once per frame: the terminal follows the folder pane to a local folder. Virtual folders,
     /// searches and remote folders leave it where it is.
     pub(super) fn follow_terminal(&mut self) {
+        let Some(pane) = self.tabs[self.active_tab].split.as_mut().and_then(|s| s.terminal.as_mut()) else { return };
         let dir = &self.current_path;
-        let local = dir.is_dir() && !crate::fs::places::is_virtual(dir) && crate::fs::network::address_of(dir).is_none();
-        if !local || !self.search_query.trim().is_empty() {
+        // Cheap checks first: no disk access unless the folder changed
+        if pane.follow.is_none() || pane.last_sent.as_deref() == Some(dir.as_path()) || !self.search_query.trim().is_empty() {
             return;
         }
-        let dir = dir.clone();
-        if let Some(pane) = self.tabs[self.active_tab].split.as_mut().and_then(|s| s.terminal.as_mut()) {
-            pane.follow_to(&dir);
+        if crate::fs::places::is_virtual(dir) || crate::fs::network::address_of(dir).is_some() || !dir.is_dir() {
+            return;
         }
+        pane.follow_to(&dir.clone());
     }
 
     /// Once per frame: a terminal whose shell ended closes, and the folder beside it comes back.
+    /// Every tab's: a background tab's shell can end too. Only the one on screen repaints on output.
     pub(super) fn poll_terminal(&mut self) {
-        let Some(split) = self.tabs[self.active_tab].split.as_mut() else { return };
-        if split.terminal.as_mut().is_some_and(TerminalPane::poll) {
-            split.terminal = None;
-            split.terminal_focused = false;
+        let active = self.active_tab;
+        for (i, split) in self.tabs.iter_mut().enumerate().filter_map(|(i, t)| Some((i, t.split.as_mut()?))) {
+            let Some(pane) = split.terminal.as_mut() else { continue };
+            pane.backend.set_visible(i == active);
+            if pane.poll() {
+                split.terminal = None;
+                split.terminal_focused = false;
+            }
         }
     }
 
@@ -339,17 +402,25 @@ impl SkiApp {
         let theme = terminal_theme(&self.theme);
         let font = egui_term::TerminalFont::new(egui_term::FontSettings { font_type: egui::FontId::monospace(crate::ui::material::FONT_BODY) });
         let pressed = ui.input(|i| i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten());
+        let overlay = self.overlay_open();
         let Some(split) = self.tabs[self.active_tab].split.as_mut() else { return live_rect };
-        if let Some(pos) = pressed {
-            if rect.contains(pos) {
-                split.terminal_focused = true;
-            } else if live_rect.contains(pos) {
-                split.terminal_focused = false;
-            }
-        }
         let Some(pane) = split.terminal.as_mut() else { return live_rect };
+        let other_focus = ui.memory(|m| m.focused()).filter(|f| pane.widget_id.is_none_or(|own| own != *f));
+        match pressed {
+            Some(pos) if !overlay && rect.contains(pos) => {
+                split.terminal_focused = true;
+                if let Some(id) = other_focus {
+                    ui.memory_mut(|m| m.surrender_focus(id));
+                }
+            }
+            Some(pos) if !overlay && live_rect.contains(pos) => split.terminal_focused = false,
+            // Another widget took the keyboard (the search box, the path bar): it keeps it
+            _ if !overlay && other_focus.is_some() => split.terminal_focused = false,
+            _ => {}
+        }
         // Keys handled this frame (F4, the menu's Enter) were for Ski, not for the new shell
-        let focused = split.terminal_focused && std::mem::replace(&mut pane.drawn, true);
+        let drawn = std::mem::replace(&mut pane.drawn, true);
+        let focused = split.terminal_focused && drawn && !overlay;
         let inner = rect.shrink(8.0);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
         // Ski hands egui's copied text on to the system clipboard (see `copy_text_out`)
@@ -360,8 +431,8 @@ impl SkiApp {
             .set_font(font)
             .set_size(inner.size())
             .on_copy(move |text| ctx.copy_text(text));
-        child.add(view);
-        if focused { rect } else { live_rect }
+        pane.widget_id = Some(child.add(view).id);
+        if split.terminal_focused { rect } else { live_rect }
     }
 }
 
@@ -369,7 +440,8 @@ impl Drop for TerminalPane {
     fn drop(&mut self) {
         // The shell and whatever it started in its group; the backend's own shutdown follows
         let pid = self.shell_pid();
-        if pid > 0 {
+        // Once it was seen to exit, its pid may already belong to someone else
+        if pid > 0 && !self.exited {
             // SAFETY: signalling a process group we started
             unsafe { libc::killpg(pid, libc::SIGHUP) };
         }
@@ -618,6 +690,168 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// One frame with a text field above the panes, as the search box sits above them.
+    fn frame_with_field(app: &mut crate::app::SkiApp, field: &mut String, focus_field: bool, events: Vec<egui::Event>) -> egui::Id {
+        let ctx = app.ctx.clone();
+        let mut raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))), events, ..Default::default() };
+        eframe::App::raw_input_hook(app, &ctx, &mut raw);
+        let mut id = egui::Id::NULL;
+        let mut out = ctx.run_ui(raw, |ui| {
+            app.handle_keyboard_inputs(ui.ctx());
+            let resp = ui.add(egui::TextEdit::singleline(field).id(egui::Id::new("test_field")));
+            if focus_field {
+                resp.request_focus();
+            }
+            id = resp.id;
+            app.render_split(ui);
+        });
+        out.textures_delta.clear();
+        id
+    }
+
+    #[test]
+    fn a_text_field_keeps_the_keyboard_it_was_given() {
+        let (mut app, base) = app_in("field_focus");
+        app.toggle_terminal();
+        let mut field = String::new();
+        for _ in 0..3 {
+            frame_with_field(&mut app, &mut field, false, vec![]);
+        }
+        let id = frame_with_field(&mut app, &mut field, true, vec![]);
+        for _ in 0..3 {
+            frame_with_field(&mut app, &mut field, false, vec![]);
+        }
+        assert_eq!(app.ctx.memory(|m| m.focused()), Some(id), "the field kept the focus");
+        assert!(!app.terminal_has_keyboard(), "the terminal let go");
+        frame_with_field(&mut app, &mut field, false, vec![egui::Event::Text("abc".into())]);
+        assert_eq!(field, "abc", "typing goes to the field");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_dialog_takes_the_keyboard_and_gives_it_back() {
+        let (mut app, base) = app_in("dialog_focus");
+        app.toggle_terminal();
+        for _ in 0..3 {
+            frame(&mut app, vec![]);
+        }
+        app.dialog = Some(crate::app::Dialog::Alert { title: "t".into(), body: "b".into() });
+        frame(&mut app, vec![]);
+        assert!(!app.terminal_has_keyboard(), "not while a dialog is up");
+        assert!(matches!(hooked(&mut app, key(egui::Key::C, egui::Modifiers::COMMAND)), egui::Event::Copy), "Ctrl+C is Ski's in a dialog");
+        app.dialog = None;
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        assert!(app.terminal_has_keyboard(), "back once it closes");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn escape_in_the_terminal_leaves_the_files_alone() {
+        let (mut app, base) = app_in("escape");
+        std::fs::write(base.join("a/file.txt"), "x").unwrap();
+        app.reload_items();
+        app.toggle_terminal();
+        app.select_path(&base.join("a/file.txt"));
+        let before = app.selected_paths();
+        for _ in 0..3 {
+            frame(&mut app, vec![]);
+        }
+        frame(&mut app, vec![key(egui::Key::Escape, egui::Modifiers::NONE), key(egui::Key::Delete, egui::Modifiers::NONE)]);
+        frame(&mut app, vec![]);
+        assert_eq!(app.selected_paths(), before, "Escape didn't clear the selection");
+        assert!(base.join("a/file.txt").exists() && app.dialog.is_none(), "Delete didn't act on the file");
+        assert!(app.terminal_has_keyboard(), "the terminal kept the keyboard");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn paste_and_copy_events_paste_and_copy() {
+        let (mut app, base) = app_in("paste");
+        app.toggle_terminal();
+        for _ in 0..3 {
+            frame(&mut app, vec![]);
+        }
+        // What Shift+Insert and the Paste key become in the hook, with no Ctrl+Shift held
+        frame(&mut app, vec![egui::Event::Paste("pasted-text".into()), egui::Event::Copy]);
+        let term = app.tabs[app.active_tab].split.as_mut().unwrap().terminal.as_mut().unwrap();
+        assert!(wait_for_text(&mut term.backend, "pasted-text", 2), "got: {:?}", screen_text(&mut term.backend).trim());
+        assert!(!screen_text(&mut term.backend).contains('^'), "no ^V or ^C typed");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn multi_line_paste_is_bracketed() {
+        let (cwd, home) = (temp("bracket"), temp("bracket_home"));
+        let Some(mut pane) = test_zsh(30, &cwd, &home) else { return };
+        assert!(wait_for_text(&mut pane.backend, "ski-ready", 3));
+        let ctx = egui::Context::default();
+        draw(&ctx, &mut pane.backend, vec![]);
+        draw(&ctx, &mut pane.backend, vec![egui::Event::Paste("echo ran-$((40+2))\n".into())]);
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(!screen_text(&mut pane.backend).contains("ran-42"), "the pasted line waits for Enter");
+    }
+
+    #[test]
+    fn the_shell_gets_a_term_type() {
+        let cwd = temp("term_env");
+        // Its own history file: the test's environment may point HISTFILE at the user's
+        let env = HashMap::from([("HISTFILE".to_string(), cwd.join("history").display().to_string())]);
+        let mut pane = super::TerminalPane::spawn_shell(&egui::Context::default(), 31, &cwd, "/bin/sh", env).unwrap();
+        type_in(&mut pane, "echo t=$TERM c=$COLORTERM\r");
+        assert!(wait_for_text(&mut pane.backend, "t=xterm-256color c=truecolor", 2), "got: {:?}", screen_text(&mut pane.backend).trim());
+    }
+
+    #[test]
+    fn zdotdir_is_private_and_refuses_a_shared_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = temp("zdot_private");
+        let dir = super::prepare_zdotdir(&base).expect("made");
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(dir.join("zsh/.zshrc").exists() && dir.join("zsh/.zshenv").exists());
+        // One only readable by others (as older Skis made it) is tightened
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(super::prepare_zdotdir(&base).is_ok());
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        // A folder others can write to, or a link planted in its place, is not used
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(super::prepare_zdotdir(&base).is_err(), "world-writable refused");
+        let other = temp("zdot_link");
+        let linked = temp("zdot_linkbase");
+        std::os::unix::fs::symlink(&other, linked.join("ski")).unwrap();
+        assert!(super::prepare_zdotdir(&linked).is_err(), "symlink refused");
+    }
+
+    #[test]
+    fn only_exits_reach_ski_and_background_tabs_close_too() {
+        let (mut app, base) = app_in("background");
+        app.toggle_terminal();
+        let pane_tab = app.active_tab;
+        let term = app.tabs[pane_tab].split.as_mut().unwrap().terminal.as_mut().unwrap();
+        type_in(term, "lots of output\r");
+        assert!(wait_for_text(&mut term.backend, "lots of output", 2));
+        assert!(term.events.try_iter().all(|(_, e)| matches!(e, egui_term::PtyEvent::Exit | egui_term::PtyEvent::ChildExit(_))), "no wakeups piling up");
+        type_in(term, "\u{4}");
+        app.new_tab(base.join("b"));
+        assert_ne!(app.active_tab, pane_tab);
+        assert!(eventually(3.0, || {
+            app.poll_terminal();
+            app.tabs[pane_tab].split.as_ref().is_some_and(|s| s.terminal.is_none())
+        }), "a background tab's ended shell closed");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn precmd_runs_after_following() {
+        let (cwd, home, other) = (temp("precmd_a"), temp("precmd_home"), temp("precmd_b"));
+        std::fs::write(home.join(".zshrc"), "_t() { PS1=\"at:${PWD:t}%# \" }\nprecmd_functions+=(_t)\n").unwrap();
+        let Some(mut pane) = test_zsh(32, &cwd, &home) else { return };
+        assert!(wait_for_text(&mut pane.backend, "at:", 3));
+        pane.follow_to(&other);
+        let want = format!("at:{}", other.file_name().unwrap().to_string_lossy());
+        assert!(wait_for_text(&mut pane.backend, &want, 2), "the prompt shows the new folder: {:?}", screen_text(&mut pane.backend).trim());
+    }
+
     #[test]
     fn ski_shortcuts_stay_quiet_while_typing_in_the_terminal() {
         let (mut app, base) = app_in("quiet");
@@ -833,7 +1067,7 @@ mod tests {
     fn zshrc_sources_the_users_config_and_registers_the_cd_handler() {
         let rc = super::zshrc();
         assert!(rc.contains(r#"[[ -r "$ZDOTDIR/.zshrc" ]] && source "$ZDOTDIR/.zshrc""#));
-        assert!(rc.contains("setopt HIST_IGNORE_SPACE"));
+        assert!(!rc.contains("HIST_IGNORE_SPACE"), "the user's own history options stand");
         assert!(rc.contains("zle -F"));
         assert!(rc.contains("[[ -z $BUFFER"));
     }
