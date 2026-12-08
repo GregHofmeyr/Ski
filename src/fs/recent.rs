@@ -59,6 +59,10 @@ fn load_history() -> Vec<Entry> {
 
 /// Remember a file that was opened or a folder that was entered (most recent first).
 pub fn record(path: &std::path::Path) {
+    // Tests open folders under the temp dir by the hundred; they stay out of the user's history
+    if cfg!(test) {
+        return;
+    }
     let Some(file) = history_file() else { return };
     if let Ok(mut last) = LAST_OWN_WRITE.lock() {
         *last = Some(std::time::Instant::now());
@@ -151,6 +155,23 @@ fn percent_decode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn record_writes_no_history_under_test() {
+        let data = std::env::temp_dir().join(format!("ski_recent_data_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let old = std::env::var_os("XDG_DATA_HOME");
+        // SAFETY: the suite runs with one test thread (see the upstream trash test's env race)
+        unsafe { std::env::set_var("XDG_DATA_HOME", &data) };
+        record(std::path::Path::new("/tmp/ski_recent_probe"));
+        let written = history_file().is_some_and(|f| f.exists());
+        match old {
+            Some(v) => unsafe { std::env::set_var("XDG_DATA_HOME", v) },
+            None => unsafe { std::env::remove_var("XDG_DATA_HOME") },
+        }
+        let _ = std::fs::remove_dir_all(&data);
+        assert!(!written, "tests must not write a recent-files history");
+    }
 
     #[test]
     fn stamps_become_epoch_seconds() {
