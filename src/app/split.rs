@@ -11,6 +11,27 @@ pub(super) const SPLIT_RATIO_MAX: f32 = 0.8;
 const DIVIDER: f32 = 6.0;
 
 /// The left pane, the right pane and the handle between them.
+/// The scope a pane is drawn in, the same whichever side it is on or whether the tab is split, so
+/// its scroll position and other widget state follow it.
+pub(super) fn pane_ui_id(pane_id: u64) -> egui::Id {
+    egui::Id::unique(("ski_pane", pane_id))
+}
+
+/// The id of a pane's file list scroll area (see `pane_ui_id`).
+pub(super) fn pane_scroll_id(pane_id: u64) -> egui::Id {
+    pane_ui_id(pane_id).with(egui::IdSalt::new(("files_scroll", pane_id)))
+}
+
+/// The file list's scroll area, scrolled to `scroll_to` when a wheel over the pane that is not
+/// focused moved it.
+pub(super) fn files_scroll_area(salt: (&'static str, u64), scroll_to: Option<f32>) -> egui::ScrollArea {
+    let area = egui::ScrollArea::vertical().id_salt(salt).auto_shrink([false, false]);
+    match scroll_to {
+        Some(y) => area.vertical_scroll_offset(y),
+        None => area,
+    }
+}
+
 pub(super) fn split_rects(area: egui::Rect, ratio: f32, divider: f32) -> (egui::Rect, egui::Rect, egui::Rect) {
     let usable = (area.width() - divider).max(0.0);
     let left_w = (usable * ratio.clamp(SPLIT_RATIO_MIN, SPLIT_RATIO_MAX)).round();
@@ -75,8 +96,9 @@ impl SkiApp {
             // A folder listing shows at once; search results and Recent are read when focused
             let shows_folder = self.search_query.trim().is_empty() && !self.in_recent() && !self.loading;
             partner.items = shows_folder.then(|| self.items.clone());
-            let (partner_id, live_id) = (self.next_tab_id, self.next_tab_id + 1);
-            self.next_tab_id += 2;
+            // The focused side keeps the tab's own id, so its scroll position survives splitting
+            let (partner_id, live_id) = (self.next_tab_id, self.tabs[self.active_tab].id);
+            self.next_tab_id += 1;
             self.tabs[self.active_tab].split = Some(Split { partner, partner_id, live_id, focused_right: false, ratio: 0.5, partner_rect: egui::Rect::NOTHING, partner_rows: Vec::new(), partner_read: None });
         }
         self.resync_watch();
@@ -182,6 +204,7 @@ impl SkiApp {
         let Some(split) = self.tabs[self.active_tab].split.as_ref() else { return self.render_live_pane(ui) };
         let (left, right, handle) = split_rects(area, split.ratio, DIVIDER);
         let (live_rect, partner_rect) = if split.focused_right { (right, left) } else { (left, right) };
+        let live_id = split.live_id;
 
         let drag = ui.interact(handle, ui.make_persistent_id("split_divider"), egui::Sense::drag());
         if drag.hovered() || drag.dragged() {
@@ -196,7 +219,7 @@ impl SkiApp {
         let line = if drag.hovered() || drag.dragged() { self.theme.mauve } else { self.theme.surface1 };
         ui.painter().vline(handle.center().x, handle.y_range(), egui::Stroke::new(1.0, line));
 
-        ui.scope_builder(egui::UiBuilder::new().max_rect(live_rect), |ui| self.render_live_pane(ui));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(live_rect).scope_id(pane_ui_id(live_id)), |ui| self.render_live_pane(ui));
         self.render_partner_pane(ui, partner_rect);
 
         let outline = egui::Stroke::new(1.5, self.theme.mauve.gamma_multiply(0.7));
@@ -212,7 +235,13 @@ impl SkiApp {
         split.partner_rect = rect;
         let partner_id = split.partner_id;
         let shows_listing = split.partner.items.is_some() && split.partner.search_query.trim().is_empty();
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(("split_partner", partner_id)));
+        // The wheel scrolls it where it is; the child is disabled, so its scroll area would not
+        let wheel = ui.input(|i| i.smooth_scroll_delta.y);
+        if wheel != 0.0 && ui.rect_contains_pointer(rect) {
+            let at = egui::scroll_area::State::load(ui.ctx(), pane_scroll_id(partner_id)).map_or(0.0, |s| s.clamped_offset().y);
+            self.partner_scroll_to = Some((at - wheel).max(0.0));
+        }
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).scope_id(pane_ui_id(partner_id)));
         child.disable();
         if shows_listing {
             let saved = self.lend_view_to_partner();
@@ -233,7 +262,15 @@ impl SkiApp {
 
         self.push_partner_drop_zones();
 
-        let click = ui.interact(rect, ui.make_persistent_id(("split_partner_click", partner_id)), egui::Sense::click());
+        let click = ui.interact(rect, ui.make_persistent_id(("split_partner_click", partner_id)), egui::Sense::click_and_drag());
+        // A drag that starts on one of its items focuses it and carries the item off, as a drag in the focused pane does
+        if click.drag_started_by(egui::PointerButton::Primary) && let Some(press) = ui.input(|i| i.pointer.press_origin()) {
+            let rows = self.tabs[tab].split.as_ref().map(|s| s.partner_rows.clone()).unwrap_or_default();
+            if rows.iter().any(|(_, r)| r.contains(press)) {
+                self.focus_other_pane();
+                self.begin_item_drag(ui, press, &rows);
+            }
+        }
         if click.clicked() {
             let under = click.interact_pointer_pos().and_then(|pos| {
                 let split = self.tabs[tab].split.as_ref()?;
@@ -252,8 +289,15 @@ impl SkiApp {
     /// screen and nothing (a text field, a button reached with Tab, a dialog or menu) has the keyboard.
     /// The path and search fields count from the frame they open, before egui hands them the focus.
     pub(super) fn intercept_switch_pane(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // The hook sees every window's input: only the main window's Tab is ours
+        if raw.viewport_id != egui::ViewportId::ROOT {
+            return;
+        }
+        // A switch is acted on in the frame it was pressed, or dropped
+        self.switch_pane_pending = false;
         let typing = self.is_editing_path || self.focus_search || ctx.memory(|m| m.focused()).is_some();
-        if !self.is_split() || self.picking() || self.dialog.is_some() || self.menu.is_some() || self.capturing_key || typing {
+        let popup = self.dialog.is_some() || self.menu.is_some() || self.jobs_popover || self.picker.is_some() || self.glyph_picker.is_some() || self.color_picker.is_some() || self.show_settings || self.theme_editor;
+        if !self.is_split() || self.picking() || popup || self.capturing_key || typing {
             return;
         }
         let keys: Vec<(egui::Key, egui::Modifiers)> =
@@ -398,6 +442,117 @@ mod tests {
     fn show(app: &mut SkiApp, dir: PathBuf) {
         app.current_path = dir;
         app.reload_items();
+    }
+
+    /// One frame of the split drawn into a 1200x800 window, with `events` as that frame's input.
+    fn draw_split(app: &mut SkiApp, ctx: &egui::Context, events: Vec<egui::Event>) {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))), events, ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| app.render_split(ui));
+        out.textures_delta.clear();
+    }
+
+    fn many_files(app: &mut SkiApp, base: &Path) {
+        for i in 0..200 {
+            std::fs::write(base.join(format!("a/f_{i:03}.txt")), "x").unwrap();
+        }
+        app.reload_items();
+    }
+
+    #[test]
+    fn each_pane_keeps_its_scroll_position_in_either_role() {
+        let (mut app, base) = split_app("scroll");
+        many_files(&mut app, &base);
+        let ctx = app.ctx.clone();
+        app.toggle_split();
+        let split = app.tabs[app.active_tab].split.as_ref().unwrap();
+        assert_eq!(split.live_id, app.tabs[app.active_tab].id, "the focused pane keeps the unsplit tab's scroll");
+        let (live, partner) = (split.live_id, split.partner_id);
+        draw_split(&mut app, &ctx, vec![]);
+        draw_split(&mut app, &ctx, vec![]);
+        let offset = |id| egui::scroll_area::State::load(&ctx, pane_scroll_id(id)).map(|s| s.clamped_offset().y);
+        assert_eq!(offset(live), Some(0.0), "live pane's scroll lives at its pane id");
+        assert_eq!(offset(partner), Some(0.0), "partner pane's scroll lives at its pane id");
+
+        // The wheel scrolls the pane it is over, even the one that is not focused
+        let over_partner = app.tabs[app.active_tab].split.as_ref().unwrap().partner_rect.center();
+        let wheel = egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -400.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers: Default::default() };
+        draw_split(&mut app, &ctx, vec![egui::Event::PointerMoved(over_partner), wheel]);
+        for _ in 0..30 {
+            draw_split(&mut app, &ctx, vec![]);
+        }
+        let scrolled = offset(partner).unwrap();
+        assert!(scrolled > 50.0, "partner scrolled by the wheel, got {scrolled}");
+        assert_eq!(offset(live), Some(0.0));
+
+        // Focused, it is drawn where it was
+        app.focus_other_pane();
+        draw_split(&mut app, &ctx, vec![]);
+        assert_eq!(offset(partner).map(|y| y.round()), Some(scrolled.round()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dragging_a_partner_item_focuses_its_pane_and_drags_the_item() {
+        let (mut app, base) = split_app("dragout");
+        many_files(&mut app, &base);
+        let ctx = app.ctx.clone();
+        app.toggle_split();
+        draw_split(&mut app, &ctx, vec![]);
+        let split = app.tabs[app.active_tab].split.as_ref().unwrap();
+        let items = split.partner.items.clone().unwrap();
+        let (idx, row) = *split.partner_rows.iter().find(|(i, _)| items[*i].name == "f_003.txt").expect("row drawn");
+        assert!(!split.focused_right);
+        let press = egui::pos2(row.left() + 12.0, row.center().y);
+        let button = |pressed| egui::Event::PointerButton { pos: press, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        draw_split(&mut app, &ctx, vec![egui::Event::PointerMoved(press), button(true)]);
+        draw_split(&mut app, &ctx, vec![egui::Event::PointerMoved(press + egui::vec2(-40.0, 0.0))]);
+        draw_split(&mut app, &ctx, vec![egui::Event::PointerMoved(press + egui::vec2(-80.0, 0.0))]);
+        assert!(app.tabs[app.active_tab].split.as_ref().unwrap().focused_right, "the dragged-from pane is focused");
+        let dnd = app.dnd.as_ref().expect("a drag started");
+        assert_eq!(dnd.items, vec![items[idx].path.clone()]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn partner_draw_leaves_thumbnail_priority_to_the_live_pane() {
+        let (mut app, base) = split_app("thumbs");
+        many_files(&mut app, &base);
+        app.settings.show_thumbnails = true;
+        app.visible_rows = 0..10;
+        app.prioritize_previews();
+        let live: Vec<PathBuf> = app.thumbs.visible_paths().to_vec();
+        assert!(!live.is_empty());
+        app.split_drawing_partner = true;
+        app.visible_rows = 150..160;
+        app.prioritize_previews();
+        assert_eq!(app.thumbs.visible_paths(), live.as_slice());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn switch_pane_leaves_other_windows_and_popups_alone() {
+        let (mut app, base) = split_app("tabwindows");
+        app.toggle_split();
+        let ctx = app.ctx.clone();
+        let tab = || egui::RawInput { events: vec![key_event(egui::Key::Tab, true)], ..Default::default() };
+
+        let mut raw = egui::RawInput { viewport_id: egui::ViewportId::from_hash_of("settings window"), ..tab() };
+        app.intercept_switch_pane(&ctx, &mut raw);
+        assert_eq!(raw.events.len(), 1, "another window keeps its Tab");
+        for open in [|a: &mut SkiApp| a.show_settings = true, |a: &mut SkiApp| a.jobs_popover = true, |a: &mut SkiApp| a.theme_editor = true] {
+            open(&mut app);
+            let mut raw = tab();
+            app.intercept_switch_pane(&ctx, &mut raw);
+            assert_eq!(raw.events.len(), 1, "a popup keeps its Tab");
+            (app.show_settings, app.jobs_popover, app.theme_editor) = (false, false, false);
+        }
+        assert!(!app.switch_pane_pending);
+
+        // A switch not acted on that frame is dropped, never fired later
+        app.switch_pane_pending = true;
+        app.intercept_switch_pane(&ctx, &mut egui::RawInput::default());
+        assert!(!app.switch_pane_pending);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

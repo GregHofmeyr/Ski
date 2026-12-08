@@ -740,6 +740,8 @@ pub struct SkiApp {
     active_tab: usize,
     /// The parked side of a split is being drawn, so ids and scroll positions are its own.
     split_drawing_partner: bool,
+    /// A wheel turned over the pane that is not focused: where its list scrolls to on the next draw.
+    partner_scroll_to: Option<f32>,
     /// A Switch pane key was taken from the input before egui could move the keyboard focus with it.
     switch_pane_pending: bool,
     /// Tabs that were closed with the place they had, the latest last, for "Reopen closed tab".
@@ -897,6 +899,7 @@ impl SkiApp {
             tabs: vec![TabSlot::live(0)],
             active_tab: 0,
             split_drawing_partner: false,
+            partner_scroll_to: None,
             switch_pane_pending: false,
             closed_tabs: Vec::new(),
             next_tab_id: 1,
@@ -1157,7 +1160,8 @@ impl SkiApp {
     /// Previews are made for the rows on screen first, then for up to two screenfuls below and
     /// one above, so scrolling finds them ready without decoding an entire huge folder up front.
     fn prioritize_previews(&mut self) {
-        if !self.settings.show_thumbnails || self.visible_rows.is_empty() {
+        // The pane that is not focused draws from the texture cache; the queue follows the focused one
+        if !self.settings.show_thumbnails || self.visible_rows.is_empty() || self.split_drawing_partner {
             return;
         }
         let shown = self.visible_rows.clone();
@@ -2760,7 +2764,8 @@ impl eframe::App for SkiApp {
             if self.is_split() {
                 self.render_split(ui);
             } else {
-                self.render_live_pane(ui);
+                let scope = egui::UiBuilder::new().scope_id(split::pane_ui_id(self.live_pane_id()));
+                ui.scope_builder(scope, |ui| self.render_live_pane(ui));
             }
         });
         self.render_selection_pill(&ctx, central.response.rect);
@@ -3775,6 +3780,7 @@ impl SkiApp {
                 self.apply_sort();
             }
 
+        let scroll_to = self.partner_scroll_to.take().filter(|_| self.split_drawing_partner);
         let cut: &[PathBuf] = match &self.clipboard {
             Some((paths, true)) => paths,
             _ => &[],
@@ -3785,7 +3791,7 @@ impl SkiApp {
         let mut item_rects: Vec<(usize, egui::Rect)> = Vec::with_capacity(self.items.len());
         let mut scroll_delta = 0.0;
         let tab_scroll_id = ("files_scroll", self.live_pane_id());
-        let scroll_out = egui::ScrollArea::vertical().id_salt(tab_scroll_id).auto_shrink([false, false]).show(ui, |ui| {
+        let scroll_out = split::files_scroll_area(tab_scroll_id, scroll_to).show(ui, |ui| {
             let gap = 1.0;
             let width = ui.available_width();
             // The whole column is taken at once and every row sits at a position computed from its index,
@@ -3873,6 +3879,7 @@ impl SkiApp {
         let grid_lines = self.settings.grid_name_lines as usize;
         let show_thumbs = self.settings.show_thumbnails;
 
+        let scroll_to = self.partner_scroll_to.take().filter(|_| self.split_drawing_partner);
         let cut: &[PathBuf] = match &self.clipboard {
             Some((paths, true)) => paths,
             _ => &[],
@@ -3883,7 +3890,7 @@ impl SkiApp {
         let mut item_rects: Vec<(usize, egui::Rect)> = Vec::with_capacity(self.items.len());
         let mut scroll_delta = 0.0;
         let tab_scroll_id = ("files_scroll", self.live_pane_id());
-        let scroll_out = egui::ScrollArea::vertical().id_salt(tab_scroll_id).auto_shrink([false, false]).show(ui, |ui| {
+        let scroll_out = split::files_scroll_area(tab_scroll_id, scroll_to).show(ui, |ui| {
             let spacing = 4.0;
             let cols = ((ui.available_width() + spacing) / (cell.x + spacing)).floor().max(1.0) as usize;
             // Leftover width is shared between the columns, so the grid fills the view like Nautilus does

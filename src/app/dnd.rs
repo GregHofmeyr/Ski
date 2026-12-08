@@ -18,7 +18,7 @@ const CARD_STEP: f32 = 4.0;
 const SYSTEM_ICON: f32 = 64.0;
 
 pub(super) struct Dnd {
-    items: Vec<PathBuf>,
+    pub(super) items: Vec<PathBuf>,
     /// The first few items, the one picked up first, for the picture that follows the pointer.
     looks: Vec<FileItem>,
     start: egui::Pos2,
