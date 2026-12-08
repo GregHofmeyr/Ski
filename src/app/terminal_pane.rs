@@ -16,8 +16,8 @@ use crate::ui::theme::SerpantinumTheme;
 
 /// The `.zshrc` Ski writes into its `ZDOTDIR`; the user's own is sourced, never edited.
 pub(super) fn zshrc() -> &'static str {
-    r#"# Written by Ski for its in-app terminal; your own ~/.zshrc is sourced below.
-ZDOTDIR="${SKI_REAL_HOME:-$HOME}"
+    r#"# Written by Ski for its in-app terminal; your own .zshrc is sourced below.
+ZDOTDIR="${SKI_USER_ZDOTDIR:-${SKI_REAL_HOME:-$HOME}}"
 [[ -r "$ZDOTDIR/.zshrc" ]] && source "$ZDOTDIR/.zshrc"
 setopt HIST_IGNORE_SPACE
 if [[ -n "$SKI_CD_FIFO" && -p "$SKI_CD_FIFO" ]]; then
@@ -35,10 +35,17 @@ fi
 "#
 }
 
-/// The `.zshenv` beside it: the user's own, if any. `ZDOTDIR` stays Ski's until `.zshrc` runs.
+/// The `.zshenv` beside it. The user's `~/.zshenv` runs as it would without Ski (with no `ZDOTDIR`
+/// set, so one that picks its own folder, such as `~/.config/zsh`, still does); the folder it chose
+/// is kept for `.zshrc`, and `ZDOTDIR` goes back to Ski's so zsh reads Ski's `.zshrc` next.
 fn zshenv() -> &'static str {
     r#"# Written by Ski for its in-app terminal; your own ~/.zshenv is sourced below.
+_ski_zdotdir="$ZDOTDIR"
+unset ZDOTDIR
 [[ -r "${SKI_REAL_HOME:-$HOME}/.zshenv" ]] && source "${SKI_REAL_HOME:-$HOME}/.zshenv"
+export SKI_USER_ZDOTDIR="${ZDOTDIR:-${SKI_REAL_HOME:-$HOME}}"
+export ZDOTDIR="$_ski_zdotdir"
+unset _ski_zdotdir
 "#
 }
 
@@ -111,6 +118,23 @@ impl TerminalPane {
         // After "pid (comm)": state ppid pgrp session tty_nr tpgid …
         let tpgid = stat.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().nth(5)).and_then(|f| f.parse::<i32>().ok());
         tpgid.is_some_and(|t| t > 0 && t != pid)
+    }
+
+    /// Ask zsh to change to `dir`. zsh does it only while waiting at a prompt with an empty line
+    /// (see `zshrc`); a write that can't go through now is dropped, and the next move tries again.
+    pub(super) fn follow_to(&mut self, dir: &Path) {
+        let Some(fifo) = &self.follow else { return };
+        if self.last_sent.as_deref() == Some(dir) {
+            return;
+        }
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let line = format!("{}\n", dir.display());
+        // No reader yet, or a full pipe: never block the window for it
+        let sent = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(fifo).and_then(|mut f| f.write_all(line.as_bytes()));
+        if sent.is_ok() {
+            self.last_sent = Some(dir.to_path_buf());
+        }
     }
 
     /// Take in what the shell reported; true once it has exited.
@@ -190,6 +214,20 @@ impl SkiApp {
     /// The tab on screen shows a terminal and it has the keyboard.
     pub(super) fn terminal_has_keyboard(&self) -> bool {
         self.tabs[self.active_tab].split.as_ref().is_some_and(|s| s.terminal.is_some() && s.terminal_focused)
+    }
+
+    /// Once per frame: the terminal follows the folder pane to a local folder. Virtual folders,
+    /// searches and remote folders leave it where it is.
+    pub(super) fn follow_terminal(&mut self) {
+        let dir = &self.current_path;
+        let local = dir.is_dir() && !crate::fs::places::is_virtual(dir) && crate::fs::network::address_of(dir).is_none();
+        if !local || !self.search_query.trim().is_empty() {
+            return;
+        }
+        let dir = dir.clone();
+        if let Some(pane) = self.tabs[self.active_tab].split.as_mut().and_then(|s| s.terminal.as_mut()) {
+            pane.follow_to(&dir);
+        }
     }
 
     /// Once per frame: a terminal whose shell ended closes, and the folder beside it comes back.
@@ -479,6 +517,81 @@ mod tests {
         frame(&mut app, vec![]);
         frame(&mut app, vec![key(egui::Key::F4, egui::Modifiers::NONE)]);
         assert!(split(&app).terminal.is_none(), "F4 closed it from inside");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn shell_cwd(pane: &super::TerminalPane) -> Option<PathBuf> {
+        std::fs::read_link(format!("/proc/{}/cwd", pane.shell_pid())).ok()
+    }
+
+    #[test]
+    fn follows_at_an_idle_empty_prompt() {
+        let (cwd, home, other) = (temp("follow_a"), temp("follow_home"), temp("follow_b"));
+        let Some(mut pane) = test_zsh(10, &cwd, &home) else { return };
+        assert!(wait_for_text(&mut pane.backend, "ski-ready", 3));
+        pane.follow_to(&other);
+        assert!(eventually(2.0, || shell_cwd(&pane).as_deref() == Some(other.as_path())), "cwd: {:?}", shell_cwd(&pane));
+        type_in(&mut pane, "fc -ln 1\r");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!screen_text(&mut pane.backend).contains("cd "), "the cd stays out of history");
+    }
+
+    #[test]
+    fn never_touches_a_half_typed_line() {
+        let (cwd, home, other) = (temp("half_a"), temp("half_home"), temp("half_b"));
+        let Some(mut pane) = test_zsh(11, &cwd, &home) else { return };
+        assert!(wait_for_text(&mut pane.backend, "ski-ready", 3));
+        type_in(&mut pane, "echo half");
+        std::thread::sleep(Duration::from_millis(200));
+        pane.follow_to(&other);
+        std::thread::sleep(Duration::from_millis(800));
+        assert_eq!(shell_cwd(&pane).as_deref(), Some(cwd.as_path()), "didn't move with a line half typed");
+        type_in(&mut pane, "-typed\r");
+        assert!(wait_for_text(&mut pane.backend, "half-typed", 2), "the line was left alone: {}", screen_text(&mut pane.backend).trim());
+    }
+
+    #[test]
+    fn waits_out_a_busy_shell() {
+        let (cwd, home, other) = (temp("busyf_a"), temp("busyf_home"), temp("busyf_b"));
+        let Some(mut pane) = test_zsh(12, &cwd, &home) else { return };
+        assert!(wait_for_text(&mut pane.backend, "ski-ready", 3));
+        type_in(&mut pane, "sleep 1.5\r");
+        assert!(eventually(1.0, || pane.is_busy()));
+        pane.follow_to(&other);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(shell_cwd(&pane).as_deref(), Some(cwd.as_path()), "nothing runs while a command does");
+        assert!(eventually(3.0, || shell_cwd(&pane).as_deref() == Some(other.as_path())), "follows once idle again");
+    }
+
+    #[test]
+    fn a_zdotdir_chosen_in_zshenv_is_honoured() {
+        // Like a setup that keeps its zsh files in ~/.config/zsh: ~/.zshenv points ZDOTDIR there
+        let (cwd, home, other) = (temp("zdot_a"), temp("zdot_home"), temp("zdot_b"));
+        let zdot = home.join(".config/zsh");
+        std::fs::create_dir_all(&zdot).unwrap();
+        std::fs::write(home.join(".zshenv"), "export ZDOTDIR=\"${ZDOTDIR:-$SKI_REAL_HOME/.config/zsh}\"\nsource $ZDOTDIR/.zshenv\n").unwrap();
+        std::fs::write(zdot.join(".zshenv"), "export SKI_TEST_ENV=from-zdotdir\n").unwrap();
+        std::fs::write(zdot.join(".zshrc"), "PS1='custom-ready%# '\n").unwrap();
+        let Some(mut pane) = test_zsh(14, &cwd, &home) else { return };
+        assert!(wait_for_text(&mut pane.backend, "custom-ready", 3), "the user's own zshrc ran: {}", screen_text(&mut pane.backend).trim());
+        type_in(&mut pane, "echo env=$SKI_TEST_ENV\r");
+        assert!(wait_for_text(&mut pane.backend, "env=from-zdotdir", 2));
+        pane.follow_to(&other);
+        assert!(eventually(2.0, || shell_cwd(&pane).as_deref() == Some(other.as_path())), "still follows");
+    }
+
+    #[test]
+    fn folder_pane_moves_lead_the_terminal() {
+        let (mut app, base) = app_in("lead");
+        let home = temp("lead_home");
+        app.toggle_terminal();
+        let Some(mut pane) = test_zsh(13, &base.join("a"), &home) else { return };
+        assert!(wait_for_text(&mut pane.backend, "ski-ready", 3));
+        app.tabs[app.active_tab].split.as_mut().unwrap().terminal = Some(pane);
+        app.current_path = base.join("b");
+        app.follow_terminal();
+        let pane = split(&app).terminal.as_ref().unwrap();
+        assert!(eventually(2.0, || shell_cwd(pane).as_deref() == Some(base.join("b").as_path())));
         let _ = std::fs::remove_dir_all(&base);
     }
 

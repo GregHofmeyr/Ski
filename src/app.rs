@@ -2710,6 +2710,7 @@ impl eframe::App for SkiApp {
         }
         self.poll_partner_listing();
         self.poll_terminal();
+        self.follow_terminal();
         self.poll_watch(&ctx);
         self.poll_drives(&ctx);
         self.poll_network(&ctx);
