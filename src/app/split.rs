@@ -22,6 +22,13 @@ pub(super) fn pane_scroll_id(pane_id: u64) -> egui::Id {
     pane_ui_id(pane_id).with(egui::IdSalt::new(("files_scroll", pane_id)))
 }
 
+/// Which click landed on the pane that is not focused.
+pub(super) enum PaneClick {
+    Primary(egui::Modifiers),
+    Secondary,
+    Middle,
+}
+
 impl Split {
     /// The split of a tab being closed, kept to reopen it: nothing watches it, so its listing goes.
     pub(super) fn closed(mut self) -> Self {
@@ -243,14 +250,13 @@ impl SkiApp {
     }
 
     /// The parked side: its listing drawn dimmed and still, by lending it the fields the renderers
-    /// use; a click on it focuses it and selects what was under the pointer.
+    /// use; a click on it focuses it and acts on what was under the pointer (see `click_partner`).
     fn render_partner_pane(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
         let tab = self.active_tab;
         let Some(split) = self.tabs[tab].split.as_mut() else { return };
         split.partner_rect = rect;
         let partner_id = split.partner_id;
         let placeholder = self.partner_placeholder();
-        let Some(split) = self.tabs[tab].split.as_mut() else { return };
         // The wheel scrolls it where it is; the child is disabled, so its scroll area would not
         let wheel = ui.input(|i| i.smooth_scroll_delta.y);
         if wheel != 0.0 && ui.rect_contains_pointer(rect) {
@@ -288,13 +294,63 @@ impl SkiApp {
                 self.begin_item_drag(ui, press, &rows);
             }
         }
-        if click.clicked() {
-            let under = click.interact_pointer_pos().and_then(|pos| {
-                let split = self.tabs[tab].split.as_ref()?;
+        let kind = if click.clicked() {
+            Some(PaneClick::Primary(ui.input(|i| i.modifiers)))
+        } else if click.secondary_clicked() {
+            Some(PaneClick::Secondary)
+        } else if click.middle_clicked() {
+            Some(PaneClick::Middle)
+        } else {
+            None
+        };
+        if let Some(kind) = kind && let Some(pos) = click.interact_pointer_pos() {
+            let under = self.tabs[tab].split.as_ref().and_then(|split| {
                 let (idx, _) = split.partner_rows.iter().find(|(_, r)| r.contains(pos))?;
-                split.partner.items.as_ref()?.get(*idx).map(|i| i.path.clone())
+                split.partner.items.as_ref()?.get(*idx).cloned()
             });
-            self.focus_partner_selecting(under);
+            let ctx = ui.ctx().clone();
+            self.click_partner(&ctx, kind, under, pos);
+        }
+    }
+
+    /// A click on the pane that is not focused, on `under` if it landed on an item: it focuses the pane
+    /// and then acts as the same click in the focused pane would. A middle click on a folder opens
+    /// it in a new tab without focusing anything.
+    pub(super) fn click_partner(&mut self, ctx: &egui::Context, click: PaneClick, under: Option<FileItem>, pos: egui::Pos2) {
+        match click {
+            PaneClick::Middle => {
+                if let Some(item) = under.filter(|i| i.is_dir) {
+                    self.new_tab(item.path);
+                }
+            }
+            PaneClick::Secondary => {
+                let kept = under.as_ref().is_some_and(|item| self.tabs[self.active_tab].split.as_ref().is_some_and(|s| s.partner.selection.contains(&item.path)));
+                if kept {
+                    self.focus_other_pane();
+                } else {
+                    self.focus_partner_selecting(under.as_ref().map(|i| i.path.clone()));
+                }
+                match under {
+                    Some(item) => self.open_menu(ctx, pos, MenuTarget::Item(item)),
+                    None if self.search_query.trim().is_empty() && !self.in_recent() => self.open_menu(ctx, pos, MenuTarget::Folder),
+                    None => {}
+                }
+            }
+            PaneClick::Primary(mods) => {
+                let Some(item) = under else { return self.focus_other_pane() };
+                if self.settings.single_click_open && !mods.command && !mods.shift {
+                    self.focus_other_pane();
+                    return self.open_item(item);
+                }
+                if mods.command || mods.shift {
+                    self.focus_other_pane();
+                    if let Some(idx) = self.items.iter().position(|i| i.path == item.path) {
+                        return self.click_select(idx, mods);
+                    }
+                    return self.select_path(&item.path);
+                }
+                self.focus_partner_selecting(Some(item.path));
+            }
         }
     }
 
@@ -780,6 +836,44 @@ mod tests {
         // The re-read the stale listing asked for lands
         app.reload_items();
         assert_eq!(app.selected_paths(), vec![file]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn other_clicks_on_the_partner_act_as_in_the_focused_pane() {
+        let item = |app: &SkiApp, name: &str| {
+            let split = app.tabs[app.active_tab].split.as_ref().unwrap();
+            split.partner.items.as_ref().unwrap().iter().find(|i| i.name == name).cloned()
+        };
+        let pos = egui::pos2(900.0, 100.0);
+
+        // Ctrl adds to what the pane had selected
+        let (mut app, base) = split_app("other_clicks");
+        let ctx = app.ctx.clone();
+        app.toggle_split();
+        app.tabs[app.active_tab].split.as_mut().unwrap().partner.selection = vec![base.join("a/inner")];
+        let file = item(&app, "file.txt");
+        app.click_partner(&ctx, PaneClick::Primary(egui::Modifiers::COMMAND), file, pos);
+        assert!(app.tabs[app.active_tab].split.as_ref().unwrap().focused_right);
+        let mut picked = app.selected_paths();
+        picked.sort();
+        assert_eq!(picked, vec![base.join("a/file.txt"), base.join("a/inner")]);
+
+        // Right-click focuses, keeps a selection it lands in, and opens the item's menu
+        app.focus_other_pane();
+        app.tabs[app.active_tab].split.as_mut().unwrap().partner.selection = vec![base.join("a/inner"), base.join("a/file.txt")];
+        let inner = item(&app, "inner");
+        app.click_partner(&ctx, PaneClick::Secondary, inner, pos);
+        assert!(app.menu.is_some(), "the item menu is open");
+        assert_eq!(app.selected_paths().len(), 2);
+        app.menu = None;
+
+        // Middle-click on a folder opens it in a new tab
+        app.focus_other_pane();
+        let inner = item(&app, "inner");
+        app.click_partner(&ctx, PaneClick::Middle, inner, pos);
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.current_path, base.join("a/inner"));
         let _ = std::fs::remove_dir_all(&base);
     }
 
