@@ -152,6 +152,7 @@ fn open_window(mut request: instance::Request) -> eframe::Result {
             ui::theme::apply(&cc.egui_ctx, &theme, &theme);
             cc.egui_ctx.set_zoom_factor(settings.scale);
 
+            let session_splits = settings.restorable_splits();
             let mut app = SkiApp::new(initial_path, theme, settings, &cc.egui_ctx);
             if fs::admin::is_admin() {
                 app.set_toast(i18n::tr("Running as administrator. Changes to settings are not saved."));
@@ -161,9 +162,13 @@ fn open_window(mut request: instance::Request) -> eframe::Result {
             }
             if let Some((paths, active)) = session.filter(|_| chooser.is_none()) {
                 app.restore_tabs(&paths, active);
+                app.restore_splits(&session_splits);
             }
             if let Some(paths) = kept_session.filter(|_| chooser.is_none()) {
                 app.add_session_tabs(&paths);
+                // The saved tabs open after the folder that was asked for
+                let shifted: Vec<_> = session_splits.into_iter().map(|s| settings::SplitSession { tab: s.tab + 1, ..s }).collect();
+                app.restore_splits(&shifted);
             }
             if let Some(path) = select {
                 app.select_path(&path);

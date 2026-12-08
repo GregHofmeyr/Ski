@@ -2,6 +2,7 @@
 //! fields like any shown tab; the other side is parked in `TabSlot::split` and swapped in on focus.
 use super::*;
 use tabs::TabState;
+use crate::settings::SplitSession;
 
 /// Narrowest and widest share of the width the left pane can take.
 pub(super) const SPLIT_RATIO_MIN: f32 = 0.2;
@@ -61,6 +62,7 @@ impl SkiApp {
     }
 
     /// The folder the side that is not focused shows.
+    #[cfg(test)]
     pub(super) fn partner_folder(&self) -> Option<&Path> {
         self.tabs[self.active_tab].split.as_ref().map(|s| s.partner.current_path.as_path())
     }
@@ -83,6 +85,47 @@ impl SkiApp {
             self.next_tab_id += 2;
             self.tabs[self.active_tab].split = Some(Split { partner, partner_id, live_id, focused_right: false, ratio: 0.5, partner_rect: egui::Rect::NOTHING, partner_rows: Vec::new(), partner_read: None });
         }
+        self.resync_watch();
+    }
+
+    /// The split tabs, numbered the way `session` numbers the tabs it saves.
+    pub(super) fn split_session(&self) -> Vec<SplitSession> {
+        let mut splits = Vec::new();
+        let mut saved = 0;
+        for slot in &self.tabs {
+            let path = slot.saved.as_ref().map_or(&self.current_path, |s| &s.current_path);
+            if is_virtual(path) || path.as_os_str().is_empty() {
+                continue;
+            }
+            if let Some(split) = slot.split.as_ref().filter(|s| !is_virtual(&s.partner.current_path)) {
+                splits.push(SplitSession { tab: saved, partner: split.partner.current_path.clone(), focused_right: split.focused_right, ratio: split.ratio });
+            }
+            saved += 1;
+        }
+        splits
+    }
+
+    /// Split the restored tabs again. `Settings::restorable_splits` gives the entries, their tabs
+    /// counted among the tabs `restore_tabs` opened; one whose folder is gone is skipped.
+    pub fn restore_splits(&mut self, splits: &[SplitSession]) {
+        let shown = self.active_tab;
+        let tab_count = self.tabs.len();
+        for entry in splits.iter().filter(|e| e.tab < tab_count && e.partner.is_dir()) {
+            self.switch_tab(entry.tab);
+            if !self.is_split() {
+                self.toggle_split();
+            }
+            let mut partner = TabState::fresh(entry.partner.clone(), self.sort_by, self.sort_order);
+            partner.type_filter = self.type_filter;
+            partner.show_hidden = self.show_hidden;
+            partner.folders_first = self.folders_first;
+            if let Some(split) = self.tabs[self.active_tab].split.as_mut() {
+                split.partner = partner;
+                split.focused_right = entry.focused_right;
+                split.ratio = entry.ratio.clamp(SPLIT_RATIO_MIN, SPLIT_RATIO_MAX);
+            }
+        }
+        self.switch_tab(shown);
         self.resync_watch();
     }
 
@@ -356,6 +399,37 @@ mod tests {
     fn show(app: &mut SkiApp, dir: PathBuf) {
         app.current_path = dir;
         app.reload_items();
+    }
+
+    #[test]
+    fn split_session_round_trips() {
+        let (mut app, base) = split_app("session");
+        app.new_tab(base.join("a"));
+        app.toggle_split();
+        let partner_id = app.tabs[1].split.as_ref().unwrap().partner_id;
+        app.focus_other_pane();
+        show(&mut app, base.join("b"));
+        app.tabs[1].split.as_mut().unwrap().ratio = 0.3;
+        assert_eq!(app.tabs[1].split.as_ref().unwrap().live_id, partner_id);
+        let (paths, active) = app.session();
+        let splits = app.split_session();
+        assert_eq!(splits, vec![crate::settings::SplitSession { tab: 1, partner: base.join("a"), focused_right: true, ratio: 0.3 }]);
+
+        let ctx = egui::Context::default();
+        let mut restored = SkiApp::new(paths[0].clone(), SerpantinumTheme::default(), Settings::default(), &ctx);
+        restored.restore_tabs(&paths, active);
+        let mut with_gone = splits.clone();
+        with_gone.push(crate::settings::SplitSession { tab: 0, partner: base.join("gone"), focused_right: false, ratio: 0.5 });
+        restored.restore_splits(&with_gone);
+        assert_eq!(restored.active_tab, 1, "the active tab is shown again");
+        assert_eq!(restored.current_path, base.join("b"));
+        let split = restored.tabs[1].split.as_ref().expect("tab 1 is split again");
+        assert_eq!(split.partner.current_path, base.join("a"));
+        assert!(split.partner.items.is_none(), "read when shown");
+        assert!(split.focused_right);
+        assert_eq!(split.ratio, 0.3);
+        assert!(restored.tabs[0].split.is_none(), "a split onto a folder that is gone is skipped");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -1888,6 +1888,7 @@ impl SkiApp {
             let (paths, active) = self.session();
             self.settings.session_tabs = paths;
             self.settings.session_active = active;
+            self.settings.session_splits = self.split_session();
         }
         // The file dialog keeps its view apart, so it neither takes nor changes the main window's
         let (view_mode, chooser_view_mode) = match self.chooser {

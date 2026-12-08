@@ -11,6 +11,17 @@ use crate::fs::scanner::{SortBy, SortOrder};
 use crate::ui::icon_style::IconStyle;
 use crate::ui::material::Column;
 
+/// One split tab of a saved session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SplitSession {
+    /// Position of the tab in `session_tabs`.
+    pub tab: usize,
+    /// The folder the side that was not focused showed.
+    pub partner: PathBuf,
+    pub focused_right: bool,
+    pub ratio: f32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -50,6 +61,8 @@ pub struct Settings {
     /// The folders of the open tabs and which one was shown, kept for `StartLocation::RestoreTabs`.
     pub session_tabs: Vec<PathBuf>,
     pub session_active: usize,
+    /// The split tabs of the last session: which saved tab, the folder beside it, and the layout.
+    pub session_splits: Vec<SplitSession>,
     // Behavior
     pub single_click_open: bool,
     pub vim_keys: bool,
@@ -595,6 +608,7 @@ impl Default for Settings {
             last_dir: None,
             session_tabs: Vec::new(),
             session_active: 0,
+            session_splits: Vec::new(),
             single_click_open: false,
             vim_keys: false,
             open_in_new_window: false,
@@ -807,6 +821,16 @@ impl Settings {
         (kept, shown)
     }
 
+    /// The splits of the last session that can still be shown, their tabs counted among the tabs
+    /// `restorable_session` keeps. A split whose tab or partner folder is gone is dropped.
+    pub fn restorable_splits(&self) -> Vec<SplitSession> {
+        self.session_splits
+            .iter()
+            .filter(|s| s.partner.is_dir() && self.session_tabs.get(s.tab).is_some_and(|p| p.is_dir()))
+            .map(|s| SplitSession { tab: self.session_tabs[..s.tab].iter().filter(|p| p.is_dir()).count(), ..s.clone() })
+            .collect()
+    }
+
     /// Saves only fields that changed since `previous`, merging onto whatever is currently on disk
     /// under an advisory lock. When `overwrite_invalid` is false, an unreadable or broken file on
     /// disk is left untouched; when true, it is rescued to a `.bak` sibling before replacing it.
@@ -859,6 +883,7 @@ impl Settings {
         for s in [&mut a, &mut b] {
             s.session_tabs.clear();
             s.session_active = 0;
+            s.session_splits.clear();
             s.last_dir = None;
             s.folder_views.clear();
             if !is_chooser {
@@ -877,6 +902,7 @@ impl Settings {
         let mut merged = incoming.clone();
         merged.session_tabs = self.session_tabs.clone();
         merged.session_active = self.session_active;
+        merged.session_splits = self.session_splits.clone();
         merged.last_dir = self.last_dir.clone();
         merged.folder_views = self.folder_views.clone();
         if !is_chooser && self.remember_view_per_folder && incoming.remember_view_per_folder {
@@ -1117,11 +1143,29 @@ mod tests {
     }
 
     #[test]
+    fn restorable_splits_follow_the_tabs_that_are_kept() {
+        let base = std::env::temp_dir().join(format!("ski_splits_settings_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("a")).unwrap();
+        std::fs::create_dir_all(base.join("b")).unwrap();
+        let split = |tab: usize, partner: &str| SplitSession { tab, partner: base.join(partner), focused_right: false, ratio: 0.5 };
+        let settings = Settings {
+            session_tabs: vec![base.join("a"), base.join("gone"), base.join("b")],
+            session_splits: vec![split(0, "b"), split(1, "a"), split(2, "a"), split(2, "gone")],
+            ..Default::default()
+        };
+        let kept = settings.restorable_splits();
+        assert_eq!(kept, vec![split(0, "b"), SplitSession { tab: 1, ..split(2, "a") }]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn same_preferences_ignores_session_and_window_mode_churn() {
         let base = Settings::default();
         let mut other_window = base.clone();
         other_window.session_tabs = vec![PathBuf::from("/tmp/other")];
         other_window.session_active = 2;
+        other_window.session_splits = vec![SplitSession { tab: 0, partner: PathBuf::from("/tmp/x"), focused_right: true, ratio: 0.3 }];
         other_window.last_dir = Some(PathBuf::from("/tmp/other"));
         other_window.folder_views.insert(PathBuf::from("/tmp/other"), ViewMode::Grid);
         other_window.chooser_view_mode = ViewMode::Grid;
@@ -1157,6 +1201,7 @@ mod tests {
         };
         local.folder_views.insert(PathBuf::from("/local"), ViewMode::List);
 
+        local.session_splits = vec![SplitSession { tab: 0, partner: PathBuf::from("/local/b"), focused_right: false, ratio: 0.5 }];
         let mut incoming = Settings {
             theme: "nord".to_owned(),
             opacity: 80,
@@ -1174,6 +1219,7 @@ mod tests {
         assert_eq!(merged.opacity, 80);
         assert_eq!(merged.session_tabs, local.session_tabs);
         assert_eq!(merged.session_active, local.session_active);
+        assert_eq!(merged.session_splits, local.session_splits);
         assert_eq!(merged.last_dir, local.last_dir);
         assert_eq!(merged.folder_views, local.folder_views);
         assert_eq!(merged.view_mode, ViewMode::List);
