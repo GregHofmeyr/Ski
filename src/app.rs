@@ -744,6 +744,8 @@ pub struct SkiApp {
     split_drawing_partner: bool,
     /// A wheel turned over the pane that is not focused: where its list scrolls to on the next draw.
     partner_scroll_to: Option<f32>,
+    /// F4 pressed inside the terminal, taken before the terminal saw it.
+    toggle_terminal_pending: bool,
     /// A Switch pane key was taken from the input before egui could move the keyboard focus with it.
     switch_pane_pending: bool,
     /// Tabs that were closed with the place they had, the latest last, for "Reopen closed tab".
@@ -902,6 +904,7 @@ impl SkiApp {
             active_tab: 0,
             split_drawing_partner: false,
             partner_scroll_to: None,
+            toggle_terminal_pending: false,
             switch_pane_pending: false,
             closed_tabs: Vec::new(),
             next_tab_id: 1,
@@ -2158,6 +2161,10 @@ impl SkiApp {
         if self.act_on_switch_pane(ctx) {
             return;
         }
+        if std::mem::take(&mut self.toggle_terminal_pending) {
+            self.toggle_terminal();
+            return;
+        }
 
         if ctx.egui_wants_keyboard_input() {
             // Down leaves the search field for the results, where every arrow walks them as in a folder;
@@ -2637,8 +2644,21 @@ impl eframe::App for SkiApp {
         // egui-winit's clipboard shortcuts are off (main.rs): the shortcuts become clipboard events
         // here, a paste carrying the system clipboard's text. This runs for every window, Settings
         // and the pickers too
+        // The terminal keeps Ctrl+C, Ctrl+V and Ctrl+X for the shell; it copies and pastes with Shift added
+        let terminal = raw_input.viewport_id == egui::ViewportId::ROOT && self.terminal_has_keyboard();
         for event in &mut raw_input.events {
             let egui::Event::Key { key, pressed: true, modifiers, .. } = *event else { continue };
+            if terminal {
+                let shifted = modifiers.command && modifiers.shift && !modifiers.alt;
+                *event = if key == egui::Key::Paste || (shifted && key == egui::Key::V) || (modifiers.shift_only() && key == egui::Key::Insert) {
+                    egui::Event::Paste(self.system_text().unwrap_or_default().replace("\r\n", "\n"))
+                } else if key == egui::Key::Copy || (shifted && key == egui::Key::C) {
+                    egui::Event::Copy
+                } else {
+                    continue;
+                };
+                continue;
+            }
             let command = modifiers.command_only();
             *event = if key == egui::Key::Paste || (command && key == egui::Key::V) || (modifiers.shift_only() && key == egui::Key::Insert) {
                 egui::Event::Paste(self.system_text().unwrap_or_default().replace("\r\n", "\n"))

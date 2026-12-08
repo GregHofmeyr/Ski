@@ -440,6 +440,7 @@ impl SkiApp {
         }
         // A switch is acted on in the frame it was pressed, or dropped
         self.switch_pane_pending = false;
+        self.toggle_terminal_pending = false;
         let typing = self.is_editing_path || self.focus_search || ctx.memory(|m| m.focused()).is_some();
         let popup = self.dialog.is_some() || self.menu.is_some() || self.jobs_popover || self.picker.is_some() || self.glyph_picker.is_some() || self.color_picker.is_some() || self.show_settings || self.theme_editor;
         if !self.is_split() || self.picking() || popup || self.capturing_key {
@@ -460,6 +461,20 @@ impl SkiApp {
             !ours
         });
         self.switch_pane_pending |= taken;
+
+        // F4 from inside the terminal closes it, before the terminal turns it into an escape sequence
+        if self.terminal_has_keyboard() {
+            let toggle: Vec<(egui::Key, egui::Modifiers)> =
+                crate::keymap::bindings(&self.settings.keybinds, crate::keymap::Action::ToggleTerminal).iter().filter_map(|b| crate::keymap::parse_binding(b)).collect();
+            let mut toggled = false;
+            raw.events.retain(|event| {
+                let egui::Event::Key { key, pressed, modifiers, .. } = event else { return true };
+                let ours = is_function_key(*key) && toggle.iter().any(|(k, m)| k == key && modifiers.command == m.command && modifiers.alt == m.alt && modifiers.shift == m.shift);
+                toggled |= ours && *pressed;
+                !ours
+            });
+            self.toggle_terminal_pending |= toggled;
+        }
     }
 
     /// Switch panes if the Switch pane key was pressed this frame. True when it did.

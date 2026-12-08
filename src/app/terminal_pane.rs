@@ -187,6 +187,11 @@ impl SkiApp {
         }
     }
 
+    /// The tab on screen shows a terminal and it has the keyboard.
+    pub(super) fn terminal_has_keyboard(&self) -> bool {
+        self.tabs[self.active_tab].split.as_ref().is_some_and(|s| s.terminal.is_some() && s.terminal_focused)
+    }
+
     /// Once per frame: a terminal whose shell ended closes, and the folder beside it comes back.
     pub(super) fn poll_terminal(&mut self) {
         let Some(split) = self.tabs[self.active_tab].split.as_mut() else { return };
@@ -214,7 +219,14 @@ impl SkiApp {
         let Some(pane) = split.terminal.as_mut() else { return live_rect };
         let inner = rect.shrink(8.0);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
-        let view = egui_term::TerminalView::new(&mut child, &mut pane.backend).set_focus(focused).set_theme(theme).set_font(font).set_size(inner.size());
+        // Ski hands egui's copied text on to the system clipboard (see `copy_text_out`)
+        let ctx = ui.ctx().clone();
+        let view = egui_term::TerminalView::new(&mut child, &mut pane.backend)
+            .set_focus(focused)
+            .set_theme(theme)
+            .set_font(font)
+            .set_size(inner.size())
+            .on_copy(move |text| ctx.copy_text(text));
         child.add(view);
         if focused { rect } else { live_rect }
     }
@@ -386,6 +398,87 @@ mod tests {
         app.toggle_split();
         assert!(!app.is_split());
         assert!(eventually(1.0, || unsafe { libc::kill(pid, 0) } != 0), "its shell ended");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    fn ctrl_shift() -> egui::Modifiers {
+        egui::Modifiers { ctrl: true, command: true, shift: true, ..Default::default() }
+    }
+
+    fn hooked(app: &mut crate::app::SkiApp, event: egui::Event) -> egui::Event {
+        let ctx = app.ctx.clone();
+        let mut raw = egui::RawInput { events: vec![event], ..Default::default() };
+        eframe::App::raw_input_hook(app, &ctx, &mut raw);
+        raw.events.pop().expect("event kept")
+    }
+
+    #[test]
+    fn ctrl_c_reaches_the_shell_while_the_terminal_has_the_keyboard() {
+        let (mut app, base) = app_in("ctrl_c");
+        app.toggle_terminal();
+        let event = hooked(&mut app, key(egui::Key::C, egui::Modifiers::COMMAND));
+        assert!(matches!(event, egui::Event::Key { key: egui::Key::C, .. }), "the shell gets ^C, got {event:?}");
+        app.tabs[app.active_tab].split.as_mut().unwrap().terminal_focused = false;
+        assert!(matches!(hooked(&mut app, key(egui::Key::C, egui::Modifiers::COMMAND)), egui::Event::Copy), "the folder pane still copies");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ctrl_shift_c_and_v_copy_and_paste_in_the_terminal() {
+        let (mut app, base) = app_in("ctrl_shift");
+        app.toggle_terminal();
+        assert!(matches!(hooked(&mut app, key(egui::Key::C, ctrl_shift())), egui::Event::Copy));
+        assert!(matches!(hooked(&mut app, key(egui::Key::V, ctrl_shift())), egui::Event::Paste(_)));
+        assert!(matches!(hooked(&mut app, key(egui::Key::V, egui::Modifiers::COMMAND)), egui::Event::Key { key: egui::Key::V, .. }), "plain Ctrl+V is the shell's");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// One frame of the split with a terminal, keys handled as Ski handles them each frame.
+    fn frame(app: &mut crate::app::SkiApp, events: Vec<egui::Event>) {
+        let ctx = app.ctx.clone();
+        let mut raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))), events, ..Default::default() };
+        eframe::App::raw_input_hook(app, &ctx, &mut raw);
+        let mut out = ctx.run_ui(raw, |ui| {
+            app.render_split(ui);
+            app.handle_keyboard_inputs(ui.ctx());
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn ski_shortcuts_stay_quiet_while_typing_in_the_terminal() {
+        let (mut app, base) = app_in("quiet");
+        std::fs::write(base.join("a/file.txt"), "x").unwrap();
+        app.reload_items();
+        app.toggle_terminal();
+        app.select_path(&base.join("a/file.txt"));
+        let before = app.selected_paths();
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![key(egui::Key::A, egui::Modifiers::COMMAND), key(egui::Key::Backspace, egui::Modifiers::NONE), key(egui::Key::J, egui::Modifiers::NONE), egui::Event::Text("j".into())]);
+        assert_eq!(app.selected_paths(), before, "Ctrl+A didn't select all");
+        assert_eq!(app.current_path, base.join("a"), "Backspace didn't go up");
+        assert!(app.dialog.is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn f4_and_f6_work_from_inside_the_terminal() {
+        let (mut app, base) = app_in("f4_inside");
+        app.toggle_terminal();
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![key(egui::Key::F6, egui::Modifiers::NONE)]);
+        assert!(!split(&app).terminal_focused, "F6 left the terminal");
+        frame(&mut app, vec![key(egui::Key::F6, egui::Modifiers::NONE)]);
+        assert!(split(&app).terminal_focused, "F6 went back");
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![key(egui::Key::F4, egui::Modifiers::NONE)]);
+        assert!(split(&app).terminal.is_none(), "F4 closed it from inside");
         let _ = std::fs::remove_dir_all(&base);
     }
 
