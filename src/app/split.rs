@@ -41,6 +41,9 @@ impl Split {
         self.partner_read = None;
         self.partner_rows.clear();
         self.partner_unreadable = false;
+        // Terminals end with their tab
+        self.terminal = None;
+        self.terminal_focused = false;
         self
     }
 }
@@ -99,6 +102,10 @@ pub(super) struct Split {
     partner_read: Option<(PathBuf, mpsc::Receiver<std::io::Result<Vec<FileItem>>>)>,
     /// The partner's folder could not be read; its empty listing says so.
     partner_unreadable: bool,
+    /// A terminal shown over the partner side; the folder stays underneath and returns when it closes.
+    pub(super) terminal: Option<super::terminal_pane::TerminalPane>,
+    /// The terminal has the keyboard; the folder pane stays the live state either way.
+    pub(super) terminal_focused: bool,
 }
 
 impl SkiApp {
@@ -110,6 +117,9 @@ impl SkiApp {
     /// Split the tab on screen, the new side opening on the same folder; or go back to one folder,
     /// keeping the focused side.
     pub(super) fn toggle_split(&mut self) {
+        if self.ask_before_closing_terminal(self.active_tab, super::terminal_pane::TerminalClose::Split) {
+            return;
+        }
         if self.tabs[self.active_tab].split.take().is_none() {
             if self.picking() {
                 return;
@@ -124,7 +134,7 @@ impl SkiApp {
             // The focused side keeps the tab's own id, so its scroll position survives splitting
             let (partner_id, live_id) = (self.next_tab_id, self.tabs[self.active_tab].id);
             self.next_tab_id += 1;
-            self.tabs[self.active_tab].split = Some(Split { partner, partner_id, live_id, focused_right: false, ratio: 0.5, partner_rect: egui::Rect::NOTHING, partner_rows: Vec::new(), partner_read: None, partner_unreadable: self.error_message.is_some() });
+            self.tabs[self.active_tab].split = Some(Split { partner, partner_id, live_id, focused_right: false, ratio: 0.5, partner_rect: egui::Rect::NOTHING, partner_rows: Vec::new(), partner_read: None, partner_unreadable: self.error_message.is_some(), terminal: None, terminal_focused: false });
         }
         self.resync_watch();
     }
@@ -251,10 +261,15 @@ impl SkiApp {
         ui.painter().vline(handle.center().x, handle.y_range(), egui::Stroke::new(1.0, line));
 
         ui.scope_builder(egui::UiBuilder::new().max_rect(live_rect).scope_id(pane_ui_id(live_id)), |ui| self.render_live_pane(ui));
-        self.render_partner_pane(ui, partner_rect);
+        let keyboard_rect = if self.tabs[self.active_tab].split.as_ref().is_some_and(|s| s.terminal.is_some()) {
+            self.render_terminal_pane(ui, live_rect, partner_rect)
+        } else {
+            self.render_partner_pane(ui, partner_rect);
+            live_rect
+        };
 
         let outline = egui::Stroke::new(1.5, self.theme.mauve.gamma_multiply(0.7));
-        ui.painter().rect_stroke(live_rect.shrink(1.0), self.theme.border_radius, outline, egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(keyboard_rect.shrink(1.0), self.theme.border_radius, outline, egui::StrokeKind::Inside);
         ui.allocate_rect(area, egui::Sense::hover());
     }
 
@@ -428,6 +443,7 @@ impl SkiApp {
         }
         // A switch is acted on in the frame it was pressed, or dropped
         self.switch_pane_pending = false;
+        self.toggle_terminal_pending = false;
         let typing = self.is_editing_path || self.focus_search || ctx.memory(|m| m.focused()).is_some();
         let popup = self.dialog.is_some() || self.menu.is_some() || self.jobs_popover || self.picker.is_some() || self.glyph_picker.is_some() || self.color_picker.is_some() || self.show_settings || self.theme_editor;
         if !self.is_split() || self.picking() || popup || self.capturing_key {
@@ -448,12 +464,35 @@ impl SkiApp {
             !ours
         });
         self.switch_pane_pending |= taken;
+
+        // F4 from inside the terminal closes it, before the terminal turns it into an escape sequence
+        if self.terminal_has_keyboard() {
+            let toggle: Vec<(egui::Key, egui::Modifiers)> =
+                crate::keymap::bindings(&self.settings.keybinds, crate::keymap::Action::ToggleTerminal).iter().filter_map(|b| crate::keymap::parse_binding(b)).collect();
+            let mut toggled = false;
+            raw.events.retain(|event| {
+                let egui::Event::Key { key, pressed, modifiers, .. } = event else { return true };
+                let ours = is_function_key(*key) && toggle.iter().any(|(k, m)| k == key && modifiers.command == m.command && modifiers.alt == m.alt && modifiers.shift == m.shift);
+                toggled |= ours && *pressed;
+                !ours
+            });
+            self.toggle_terminal_pending |= toggled;
+        }
     }
 
     /// Switch panes if the Switch pane key was pressed this frame. True when it did.
     pub(super) fn act_on_switch_pane(&mut self, ctx: &egui::Context) -> bool {
         if !std::mem::take(&mut self.switch_pane_pending) || !self.is_split() {
             return false;
+        }
+        // With a terminal, the keyboard moves between it and the folder pane
+        if let Some(split) = self.tabs[self.active_tab].split.as_mut().filter(|s| s.terminal.is_some()) {
+            split.terminal_focused = !split.terminal_focused;
+            self.is_editing_path = false;
+            if let Some(id) = ctx.memory(|m| m.focused()) {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+            return true;
         }
         // A field being typed in belongs to the pane being left
         self.is_editing_path = false;

@@ -60,11 +60,12 @@ pub enum Action {
     ReopenTab,
     ConnectToServer,
     ToggleSplit,
+    ToggleTerminal,
     SwitchPane,
 }
 
 impl Action {
-    pub const ALL: [Action; 54] = [
+    pub const ALL: [Action; 55] = [
         Action::MoveDown, Action::MoveUp, Action::Open, Action::ParentFolder, Action::Back, Action::Forward,
         Action::First, Action::Last, Action::Filter, Action::EditPath, Action::ToggleHidden, Action::ZoomIn, Action::ZoomOut, Action::ListView,
         Action::GridView, Action::PinFolder, Action::Properties, Action::Copy, Action::Cut, Action::Paste,
@@ -75,7 +76,7 @@ impl Action {
         Action::Undo, Action::Redo, Action::Duplicate, Action::MakeLink, Action::OpenTerminal, Action::OpenAsAdmin,
         Action::InvertSelection, Action::SelectPattern, Action::SelectNone, Action::ContextMenu,
         Action::ShowJobs, Action::QuickLook, Action::AssignTags, Action::ReopenTab, Action::ConnectToServer,
-        Action::ToggleSplit, Action::SwitchPane,
+        Action::ToggleSplit, Action::SwitchPane, Action::ToggleTerminal,
     ];
 
     /// Stable id used as the key in settings.json.
@@ -99,7 +100,7 @@ impl Action {
             Action::SelectNone => "select_none", Action::ContextMenu => "context_menu",
             Action::ShowJobs => "show_jobs", Action::QuickLook => "quick_look", Action::AssignTags => "assign_tags",
             Action::ReopenTab => "reopen_tab", Action::ConnectToServer => "connect_to_server",
-            Action::ToggleSplit => "toggle_split", Action::SwitchPane => "switch_pane",
+            Action::ToggleSplit => "toggle_split", Action::SwitchPane => "switch_pane", Action::ToggleTerminal => "toggle_terminal",
         }
     }
 
@@ -124,7 +125,7 @@ impl Action {
             Action::SelectNone => tr("Deselect all"), Action::ContextMenu => tr("Open context menu"),
             Action::ShowJobs => tr("Show file operations"), Action::QuickLook => tr("Quick Look"), Action::AssignTags => tr("Add tag…"),
             Action::ReopenTab => tr("Reopen closed tab"), Action::ConnectToServer => tr("Connect to server…"),
-            Action::ToggleSplit => tr("Split view"), Action::SwitchPane => tr("Switch pane"),
+            Action::ToggleSplit => tr("Split view"), Action::SwitchPane => tr("Switch pane"), Action::ToggleTerminal => tr("Terminal pane"),
         }
     }
 
@@ -135,7 +136,7 @@ impl Action {
             | Action::Forward | Action::First | Action::Last | Action::EditPath | Action::GoHome
             | Action::NewTab | Action::CloseTab | Action::NextTab | Action::PrevTab | Action::ReopenTab | Action::ConnectToServer | Action::SwitchPane => tr("Navigation"),
             Action::Filter | Action::ToggleHidden | Action::ZoomIn | Action::ZoomOut | Action::ListView | Action::GridView | Action::Refresh
-            | Action::Settings | Action::ShowShortcuts | Action::Quit | Action::ToggleSplit => tr("View"),
+            | Action::Settings | Action::ShowShortcuts | Action::Quit | Action::ToggleSplit | Action::ToggleTerminal => tr("View"),
             _ => tr("Files"),
         }
     }
@@ -158,12 +159,12 @@ impl Action {
             Action::NewTab => &["Ctrl+T"], Action::CloseTab => &["Ctrl+W"],
             Action::NextTab => &["Ctrl+Tab", "Ctrl+PageDown"], Action::PrevTab => &["Ctrl+Shift+Tab", "Ctrl+PageUp"],
             Action::Undo => &["Ctrl+Z"], Action::Redo => &["Ctrl+Shift+Z", "Ctrl+Y"],
-            Action::Duplicate => &["Ctrl+Shift+D"], Action::MakeLink => &["Ctrl+Shift+M"], Action::OpenTerminal => &["F4"], Action::OpenAsAdmin => &[],
+            Action::Duplicate => &["Ctrl+Shift+D"], Action::MakeLink => &["Ctrl+Shift+M"], Action::OpenTerminal => &["Shift+F4"], Action::OpenAsAdmin => &[],
             Action::InvertSelection => &["Ctrl+Shift+I"], Action::SelectPattern => &["Ctrl+S"],
             Action::SelectNone => &["Ctrl+Shift+A"], Action::ContextMenu => &["Menu", "Shift+F10"],
             Action::ShowJobs => &["Ctrl+J"], Action::QuickLook => &["Space"], Action::AssignTags => &["Alt+T"], Action::ReopenTab => &["Ctrl+Shift+T"],
             Action::ConnectToServer => &["Ctrl+K"],
-            Action::ToggleSplit => &["F3"], Action::SwitchPane => &["Tab", "F6"],
+            Action::ToggleSplit => &["F3"], Action::SwitchPane => &["Tab", "F6"], Action::ToggleTerminal => &["F4"],
         }
     }
 }
@@ -293,6 +294,14 @@ mod tests {
         let ids: std::collections::HashSet<_> = Action::ALL.iter().map(|a| a.id()).collect();
         assert_eq!(ids.len(), Action::ALL.len());
         assert_eq!(parse_binding("Tab"), Some((egui::Key::Tab, egui::Modifiers::NONE)));
+    }
+
+    #[test]
+    fn f4_opens_the_terminal_pane_and_shift_f4_the_external_terminal() {
+        assert_eq!(Action::ToggleTerminal.id(), "toggle_terminal");
+        assert_eq!(Action::ToggleTerminal.default_bindings(), &["F4"]);
+        assert_eq!(Action::OpenTerminal.default_bindings(), &["Shift+F4"]);
+        assert!(Action::ALL.contains(&Action::ToggleTerminal));
     }
 
     #[test]

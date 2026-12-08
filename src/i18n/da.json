@@ -839,5 +839,11 @@
   "Split view": "Delt visning",
   "Switch pane": "Skift rude",
   "Click to show": "Klik for at vise",
-  "Close split view": "Luk delt visning"
+  "Close split view": "Luk delt visning",
+  "Terminal pane": "Terminalpanel",
+  "Open terminal pane": "Åbn terminalpanel",
+  "Close terminal pane": "Luk terminalpanel",
+  "A command is still running in the terminal": "En kommando kører stadig i terminalen",
+  "Closing the terminal stops it.": "Lukkes terminalen, stopper den.",
+  "Close anyway": "Luk alligevel"
 }

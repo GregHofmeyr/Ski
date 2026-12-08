@@ -839,5 +839,11 @@
   "Split view": "Vista dividida",
   "Switch pane": "Cambiar de panel",
   "Click to show": "Haz clic para mostrar",
-  "Close split view": "Cerrar vista dividida"
+  "Close split view": "Cerrar vista dividida",
+  "Terminal pane": "Panel de terminal",
+  "Open terminal pane": "Abrir panel de terminal",
+  "Close terminal pane": "Cerrar panel de terminal",
+  "A command is still running in the terminal": "Todavía se está ejecutando un comando en la terminal",
+  "Closing the terminal stops it.": "Cerrar la terminal lo detiene.",
+  "Close anyway": "Cerrar de todos modos"
 }

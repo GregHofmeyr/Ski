@@ -26,6 +26,7 @@ mod swipe;
 mod watching;
 mod tabs;
 mod split;
+mod terminal_pane;
 use swipe::{Swipe, SwipeDetector};
 use tabs::TabSlot;
 use network_ui::OpenIn;
@@ -110,6 +111,7 @@ enum MenuAction {
     Unavailable(&'static str),
     /// Split the tab, or go back to one folder.
     ToggleSplit,
+    ToggleTerminal,
     Open(FileItem),
     OpenPath(PathBuf),
     OpenInNewTab(PathBuf),
@@ -408,6 +410,8 @@ pub(crate) enum ConfirmAction {
     ReplaceFile { queue: Vec<PathBuf>, answer: Vec<PathBuf> },
     /// A plugin entry that asked "are you sure?": the plugin, the entry and its files.
     Plugin(&'static str, String, Vec<PathBuf>),
+    /// A terminal is running a command: what to close once that's agreed.
+    CloseTerminal(terminal_pane::TerminalClose),
 }
 
 /// Action offered by a toast, such as undoing a move to the trash.
@@ -742,6 +746,8 @@ pub struct SkiApp {
     split_drawing_partner: bool,
     /// A wheel turned over the pane that is not focused: where its list scrolls to on the next draw.
     partner_scroll_to: Option<f32>,
+    /// F4 pressed inside the terminal, taken before the terminal saw it.
+    toggle_terminal_pending: bool,
     /// A Switch pane key was taken from the input before egui could move the keyboard focus with it.
     switch_pane_pending: bool,
     /// Tabs that were closed with the place they had, the latest last, for "Reopen closed tab".
@@ -900,6 +906,7 @@ impl SkiApp {
             active_tab: 0,
             split_drawing_partner: false,
             partner_scroll_to: None,
+            toggle_terminal_pending: false,
             switch_pane_pending: false,
             closed_tabs: Vec::new(),
             next_tab_id: 1,
@@ -2156,6 +2163,14 @@ impl SkiApp {
         if self.act_on_switch_pane(ctx) {
             return;
         }
+        if std::mem::take(&mut self.toggle_terminal_pending) {
+            self.toggle_terminal();
+            return;
+        }
+        // Every other key is the shell's
+        if self.terminal_has_keyboard() {
+            return;
+        }
 
         if ctx.egui_wants_keyboard_input() {
             // Down leaves the search field for the results, where every arrow walks them as in a folder;
@@ -2406,6 +2421,10 @@ impl SkiApp {
         if self.handle_split_keys(ctx) {
             handled = true;
         }
+        if !self.picking() && self.is_act_pressed(ctx, crate::keymap::Action::ToggleTerminal) {
+            self.toggle_terminal();
+            handled = true;
+        }
         if !self.picking() && self.is_act_pressed(ctx, crate::keymap::Action::OpenTerminal) {
             let here = self.current_path.clone();
             self.open_terminal(&here);
@@ -2631,8 +2650,21 @@ impl eframe::App for SkiApp {
         // egui-winit's clipboard shortcuts are off (main.rs): the shortcuts become clipboard events
         // here, a paste carrying the system clipboard's text. This runs for every window, Settings
         // and the pickers too
+        // The terminal keeps Ctrl+C, Ctrl+V and Ctrl+X for the shell; it copies and pastes with Shift added
+        let terminal = raw_input.viewport_id == egui::ViewportId::ROOT && self.terminal_has_keyboard();
         for event in &mut raw_input.events {
             let egui::Event::Key { key, pressed: true, modifiers, .. } = *event else { continue };
+            if terminal {
+                let shifted = modifiers.command && modifiers.shift && !modifiers.alt;
+                *event = if key == egui::Key::Paste || (shifted && key == egui::Key::V) || (modifiers.shift_only() && key == egui::Key::Insert) {
+                    egui::Event::Paste(self.system_text().unwrap_or_default().replace("\r\n", "\n"))
+                } else if key == egui::Key::Copy || (shifted && key == egui::Key::C) {
+                    egui::Event::Copy
+                } else {
+                    continue;
+                };
+                continue;
+            }
             let command = modifiers.command_only();
             *event = if key == egui::Key::Paste || (command && key == egui::Key::V) || (modifiers.shift_only() && key == egui::Key::Insert) {
                 egui::Event::Paste(self.system_text().unwrap_or_default().replace("\r\n", "\n"))
@@ -2683,12 +2715,16 @@ impl eframe::App for SkiApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }
         self.poll_partner_listing();
+        self.poll_terminal();
+        self.follow_terminal();
         self.poll_watch(&ctx);
         self.poll_drives(&ctx);
         self.poll_network(&ctx);
         self.drop_zones.clear();
         self.poll_config_files(&ctx);
-        self.close_with_side_windows(&ctx);
+        if !self.close_window_terminals(&ctx) {
+            self.close_with_side_windows(&ctx);
+        }
         self.sync_settings(&ctx);
         let shown_px = match self.view_mode {
             ViewMode::Grid => self.settings.grid_size.picture_size(),
@@ -4806,6 +4842,7 @@ impl SkiApp {
             MenuAction::MakeLink(paths) => self.make_links(paths),
             MenuAction::OpenTerminal(path) => self.open_terminal(&path),
             MenuAction::ToggleSplit => self.toggle_split(),
+            MenuAction::ToggleTerminal => self.toggle_terminal(),
             MenuAction::OpenAsAdmin(path) => self.open_as_admin(&path),
             MenuAction::InvertSelection => self.invert_selection(),
             MenuAction::SelectPattern => self.open_select_pattern(),
@@ -5134,6 +5171,8 @@ impl SkiApp {
                     mark.push(icon_entry(here));
                     mark.push((icons::TERMINAL, tr("Open in terminal"), MenuAction::OpenTerminal(here.clone())));
                     mark.push((icons::VIEW_COLUMN, if self.is_split() { tr("Close split view") } else { tr("Split view") }, MenuAction::ToggleSplit));
+                    let has_terminal = self.tabs[self.active_tab].split.as_ref().is_some_and(|s| s.terminal.is_some());
+                    mark.push((icons::TERMINAL, if has_terminal { tr("Close terminal pane") } else { tr("Open terminal pane") }, MenuAction::ToggleTerminal));
                     mark.push((icons::APPS, tr("Open with…"), MenuAction::OpenWith(here.clone())));
                     mark.extend(admin_entry(here));
                     mark
@@ -5300,6 +5339,7 @@ impl SkiApp {
             MenuAction::NewFile => A::NewFile,
             MenuAction::Refresh => A::Refresh,
             MenuAction::ToggleSplit => A::ToggleSplit,
+            MenuAction::ToggleTerminal => A::ToggleTerminal,
             MenuAction::NewWindow => A::NewWindow,
             MenuAction::NewTab => A::NewTab,
             MenuAction::Duplicate(_) => A::Duplicate,
@@ -5756,8 +5796,11 @@ impl SkiApp {
         let mut close = material::dialog_header(ui, title, None, &theme, "confirm_close");
         ui.label(egui::RichText::new(body.as_str()).size(material::FONT_BODY).color(theme.subtext0));
 
-        let replacing = matches!(action, ConfirmAction::ReplaceFile { .. });
-        let icon = if replacing { icons::CHECK } else { icons::DELETE_FOREVER };
+        let icon = match action {
+            ConfirmAction::ReplaceFile { .. } => icons::CHECK,
+            ConfirmAction::CloseTerminal(_) => icons::CLOSE,
+            _ => icons::DELETE_FOREVER,
+        };
         let footer = material::dialog_footer(ui, &theme, FooterSpec { danger: true, ..FooterSpec::new("confirm", icon, confirm) });
         close |= footer.cancel;
         if footer.primary {
@@ -5765,6 +5808,7 @@ impl SkiApp {
                 ConfirmAction::DeleteForever(paths) => self.delete_forever(paths),
                 ConfirmAction::EmptyTrash => self.empty_trash(),
                 ConfirmAction::Plugin(plugin, id, paths) => self.run_plugin_confirmed(ui.ctx(), plugin, &id, &paths),
+                ConfirmAction::CloseTerminal(what) => self.close_terminal_anyway(what),
                 ConfirmAction::ReplaceFile { mut queue, answer } => {
                     if queue.is_empty() {
                         self.chooser_answer_with(&answer);

@@ -839,5 +839,11 @@
   "Split view": "Vue scindée",
   "Switch pane": "Changer de volet",
   "Click to show": "Cliquez pour afficher",
-  "Close split view": "Fermer la vue scindée"
+  "Close split view": "Fermer la vue scindée",
+  "Terminal pane": "Panneau de terminal",
+  "Open terminal pane": "Ouvrir le panneau de terminal",
+  "Close terminal pane": "Fermer le panneau de terminal",
+  "A command is still running in the terminal": "Une commande est encore en cours dans le terminal",
+  "Closing the terminal stops it.": "Fermer le terminal l’arrête.",
+  "Close anyway": "Fermer quand même"
 }
