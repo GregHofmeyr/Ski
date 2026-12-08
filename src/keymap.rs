@@ -59,10 +59,12 @@ pub enum Action {
     AssignTags,
     ReopenTab,
     ConnectToServer,
+    ToggleSplit,
+    SwitchPane,
 }
 
 impl Action {
-    pub const ALL: [Action; 52] = [
+    pub const ALL: [Action; 54] = [
         Action::MoveDown, Action::MoveUp, Action::Open, Action::ParentFolder, Action::Back, Action::Forward,
         Action::First, Action::Last, Action::Filter, Action::EditPath, Action::ToggleHidden, Action::ZoomIn, Action::ZoomOut, Action::ListView,
         Action::GridView, Action::PinFolder, Action::Properties, Action::Copy, Action::Cut, Action::Paste,
@@ -73,6 +75,7 @@ impl Action {
         Action::Undo, Action::Redo, Action::Duplicate, Action::MakeLink, Action::OpenTerminal, Action::OpenAsAdmin,
         Action::InvertSelection, Action::SelectPattern, Action::SelectNone, Action::ContextMenu,
         Action::ShowJobs, Action::QuickLook, Action::AssignTags, Action::ReopenTab, Action::ConnectToServer,
+        Action::ToggleSplit, Action::SwitchPane,
     ];
 
     /// Stable id used as the key in settings.json.
@@ -96,6 +99,7 @@ impl Action {
             Action::SelectNone => "select_none", Action::ContextMenu => "context_menu",
             Action::ShowJobs => "show_jobs", Action::QuickLook => "quick_look", Action::AssignTags => "assign_tags",
             Action::ReopenTab => "reopen_tab", Action::ConnectToServer => "connect_to_server",
+            Action::ToggleSplit => "toggle_split", Action::SwitchPane => "switch_pane",
         }
     }
 
@@ -120,6 +124,7 @@ impl Action {
             Action::SelectNone => tr("Deselect all"), Action::ContextMenu => tr("Open context menu"),
             Action::ShowJobs => tr("Show file operations"), Action::QuickLook => tr("Quick Look"), Action::AssignTags => tr("Add tag…"),
             Action::ReopenTab => tr("Reopen closed tab"), Action::ConnectToServer => tr("Connect to server…"),
+            Action::ToggleSplit => tr("Split view"), Action::SwitchPane => tr("Switch pane"),
         }
     }
 
@@ -128,9 +133,9 @@ impl Action {
         match self {
             Action::MoveDown | Action::MoveUp | Action::Open | Action::ParentFolder | Action::Back
             | Action::Forward | Action::First | Action::Last | Action::EditPath | Action::GoHome
-            | Action::NewTab | Action::CloseTab | Action::NextTab | Action::PrevTab | Action::ReopenTab | Action::ConnectToServer => tr("Navigation"),
+            | Action::NewTab | Action::CloseTab | Action::NextTab | Action::PrevTab | Action::ReopenTab | Action::ConnectToServer | Action::SwitchPane => tr("Navigation"),
             Action::Filter | Action::ToggleHidden | Action::ZoomIn | Action::ZoomOut | Action::ListView | Action::GridView | Action::Refresh
-            | Action::Settings | Action::ShowShortcuts | Action::Quit => tr("View"),
+            | Action::Settings | Action::ShowShortcuts | Action::Quit | Action::ToggleSplit => tr("View"),
             _ => tr("Files"),
         }
     }
@@ -158,6 +163,7 @@ impl Action {
             Action::SelectNone => &["Ctrl+Shift+A"], Action::ContextMenu => &["Menu", "Shift+F10"],
             Action::ShowJobs => &["Ctrl+J"], Action::QuickLook => &["Space"], Action::AssignTags => &["Alt+T"], Action::ReopenTab => &["Ctrl+Shift+T"],
             Action::ConnectToServer => &["Ctrl+K"],
+            Action::ToggleSplit => &["F3"], Action::SwitchPane => &["Tab", "F6"],
         }
     }
 }
@@ -276,6 +282,18 @@ pub fn is_action_pressed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_actions_have_ids_and_defaults() {
+        assert_eq!(Action::ToggleSplit.id(), "toggle_split");
+        assert_eq!(Action::SwitchPane.id(), "switch_pane");
+        assert_eq!(Action::ToggleSplit.default_bindings(), &["F3"]);
+        assert_eq!(Action::SwitchPane.default_bindings(), &["Tab", "F6"]);
+        assert!(Action::ALL.contains(&Action::ToggleSplit) && Action::ALL.contains(&Action::SwitchPane));
+        let ids: std::collections::HashSet<_> = Action::ALL.iter().map(|a| a.id()).collect();
+        assert_eq!(ids.len(), Action::ALL.len());
+        assert_eq!(parse_binding("Tab"), Some((egui::Key::Tab, egui::Modifiers::NONE)));
+    }
 
     #[test]
     fn test_is_bare_letter() {

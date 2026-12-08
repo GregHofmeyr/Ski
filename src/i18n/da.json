@@ -835,5 +835,9 @@
   "Locked “{}”": "“{}” er låst",
   "Could not lock “{}”: {}": "Kunne ikke låse “{}”: {}",
   "The drive is locked": "Drevet er låst",
-  "It holds no filesystem that can be mounted": "Det indeholder intet filsystem, der kan monteres"
+  "It holds no filesystem that can be mounted": "Det indeholder intet filsystem, der kan monteres",
+  "Split view": "Delt visning",
+  "Switch pane": "Skift rude",
+  "Click to show": "Klik for at vise",
+  "Close split view": "Luk delt visning"
 }

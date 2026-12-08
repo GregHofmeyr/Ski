@@ -471,6 +471,11 @@ impl Thumbnails {
     }
 
     /// Tell the loader which files are on screen and nearby: their previews are prioritized and
+    #[cfg(test)]
+    pub(crate) fn visible_paths(&self) -> &[PathBuf] {
+        &self.visible
+    }
+
     /// queued on demand, while queued jobs that scrolled out of view are dropped.
     pub fn set_visible<'a>(&mut self, paths: impl Iterator<Item = &'a Path>) {
         let paths: Vec<&Path> = paths.collect();

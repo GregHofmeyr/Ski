@@ -835,5 +835,9 @@
   "Locked “{}”": "„{}“ gesperrt",
   "Could not lock “{}”: {}": "„{}“ konnte nicht gesperrt werden: {}",
   "The drive is locked": "Das Laufwerk ist gesperrt",
-  "It holds no filesystem that can be mounted": "Es enthält kein Dateisystem, das eingehängt werden kann"
+  "It holds no filesystem that can be mounted": "Es enthält kein Dateisystem, das eingehängt werden kann",
+  "Split view": "Geteilte Ansicht",
+  "Switch pane": "Bereich wechseln",
+  "Click to show": "Zum Anzeigen klicken",
+  "Close split view": "Geteilte Ansicht schließen"
 }

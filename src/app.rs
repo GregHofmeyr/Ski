@@ -25,6 +25,7 @@ mod quick_look;
 mod swipe;
 mod watching;
 mod tabs;
+mod split;
 use swipe::{Swipe, SwipeDetector};
 use tabs::TabSlot;
 use network_ui::OpenIn;
@@ -107,6 +108,8 @@ struct ContextMenu {
 enum MenuAction {
     /// A greyed-out entry; the text says why it can't be used.
     Unavailable(&'static str),
+    /// Split the tab, or go back to one folder.
+    ToggleSplit,
     Open(FileItem),
     OpenPath(PathBuf),
     OpenInNewTab(PathBuf),
@@ -735,6 +738,12 @@ pub struct SkiApp {
     // Tabs: the one on screen is the app itself, the others are parked in their slot
     tabs: Vec<TabSlot>,
     active_tab: usize,
+    /// The parked side of a split is being drawn, so ids and scroll positions are its own.
+    split_drawing_partner: bool,
+    /// A wheel turned over the pane that is not focused: where its list scrolls to on the next draw.
+    partner_scroll_to: Option<f32>,
+    /// A Switch pane key was taken from the input before egui could move the keyboard focus with it.
+    switch_pane_pending: bool,
     /// Tabs that were closed with the place they had, the latest last, for "Reopen closed tab".
     closed_tabs: Vec<(usize, tabs::TabState)>,
     next_tab_id: u64,
@@ -889,6 +898,9 @@ impl SkiApp {
             capturing_key: false,
             tabs: vec![TabSlot::live(0)],
             active_tab: 0,
+            split_drawing_partner: false,
+            partner_scroll_to: None,
+            switch_pane_pending: false,
             closed_tabs: Vec::new(),
             next_tab_id: 1,
             tab_enter: None,
@@ -1148,7 +1160,8 @@ impl SkiApp {
     /// Previews are made for the rows on screen first, then for up to two screenfuls below and
     /// one above, so scrolling finds them ready without decoding an entire huge folder up front.
     fn prioritize_previews(&mut self) {
-        if !self.settings.show_thumbnails || self.visible_rows.is_empty() {
+        // The pane that is not focused draws from the texture cache; the queue follows the focused one
+        if !self.settings.show_thumbnails || self.visible_rows.is_empty() || self.split_drawing_partner {
             return;
         }
         let shown = self.visible_rows.clone();
@@ -1879,6 +1892,7 @@ impl SkiApp {
             let (paths, active) = self.session();
             self.settings.session_tabs = paths;
             self.settings.session_active = active;
+            self.settings.session_splits = self.split_session();
         }
         // The file dialog keeps its view apart, so it neither takes nor changes the main window's
         let (view_mode, chooser_view_mode) = match self.chooser {
@@ -2385,6 +2399,9 @@ impl SkiApp {
             self.make_links(self.selected_paths());
             handled = true;
         }
+        if self.handle_split_keys(ctx) {
+            handled = true;
+        }
         if !self.picking() && self.is_act_pressed(ctx, crate::keymap::Action::OpenTerminal) {
             let here = self.current_path.clone();
             self.open_terminal(&here);
@@ -2605,7 +2622,8 @@ impl eframe::App for SkiApp {
         [0.0; 4]
     }
 
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.intercept_switch_pane(ctx, raw_input);
         // egui-winit's clipboard shortcuts are off (main.rs): the shortcuts become clipboard events
         // here, a paste carrying the system clipboard's text. This runs for every window, Settings
         // and the pickers too
@@ -2660,6 +2678,7 @@ impl eframe::App for SkiApp {
         if self.poll_reload() {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }
+        self.poll_partner_listing();
         self.poll_watch(&ctx);
         self.poll_drives(&ctx);
         self.poll_network(&ctx);
@@ -2742,73 +2761,11 @@ impl eframe::App for SkiApp {
         self.render_chooser_bar(ui);
 
         let central = chrome::content(ui, &theme, |ui| {
-            let background = ui.interact(ui.max_rect(), ui.make_persistent_id("list_background"), egui::Sense::click_and_drag());
-            if background.secondary_clicked() && self.search_query.trim().is_empty() && !self.in_recent()
-                && let Some(pos) = background.interact_pointer_pos() {
-                    self.open_menu(ui.ctx(), pos, MenuTarget::Folder);
-                }
-            if background.clicked() && self.drag_select.is_none() && !self.selection.is_empty() {
-                self.selection.clear();
-                self.selected_index = None;
-                self.anchor = None;
-                self.last_cursor = None;
-            }
-
-            let pinch = ui.input(|i| i.zoom_delta());
-            if pinch != 1.0 && ui.rect_contains_pointer(ui.max_rect()) {
-                self.zoom_accum += pinch.ln();
-                if self.zoom_accum.abs() >= 0.12 {
-                    let delta = if self.zoom_accum > 0.0 { 1 } else { -1 };
-                    self.zoom_accum = 0.0;
-                    self.zoom_icons(delta);
-                }
-            }
-
-            let show_filter_bar = !self.search_query.trim().is_empty() || self.type_filter != TypeFilter::All;
-            material::collapsible(ui, "filter_bar_collapse", show_filter_bar, |ui| {
-                self.render_filter_bar(ui);
-            });
-
-            if self.settings.swipe_navigation && self.chooser.is_none() {
-                let (scroll, now) = ui.input(|i| (i.smooth_scroll_delta, i.time));
-                // Over the listing, below the filter bar, and not while files are being dragged or selected
-                let over = ui.rect_contains_pointer(ui.available_rect_before_wrap()) && self.dnd.is_none() && self.drag_select.is_none();
-                match self.swipe.feed(if over { scroll } else { egui::Vec2::ZERO }, now) {
-                    Some(Swipe::Back) => self.go_back(),
-                    Some(Swipe::Forward) => self.go_forward(),
-                    None => {}
-                }
-            }
-
-            if let Some(err) = &self.error_message {
-                material::empty_state(ui, &self.theme, icons::INFO, tr("This folder can't be opened"), Some(err));
-            } else if self.items.is_empty() {
-                let (icon, title, hint) = if self.loading {
-                    (icons::FOLDER, tr("Loading…"), None)
-                } else if !self.search_query.trim().is_empty() {
-                    if self.search.is_running() {
-                        (icons::SEARCH, tr("Searching…"), None)
-                    } else {
-                        (icons::SEARCH_OFF, tr("No results"), Some(if self.type_filter == TypeFilter::All { tr("Try a different name") } else { tr("Try a different name or file type") }))
-                    }
-                } else if self.in_bookmarks() {
-                    (icons::HEART, tr("No bookmarks yet"), Some(tr("Mark files and folders with a heart to find them here")))
-                } else if self.in_recent() {
-                    (icons::RECENT, tr("Nothing recent yet"), Some(tr("Files you open show up here")))
-                } else if self.in_trash() {
-                    (icons::TRASH, tr("The trash is empty"), Some(tr("Deleted files end up here")))
-                } else if self.type_filter != TypeFilter::All {
-                    (icons::SEARCH_OFF, tr("Nothing matches"), Some(tr("Try another file type in the view options")))
-                } else {
-                    (icons::FOLDER, tr("This folder is empty"), Some(tr("Right-click to create a file or folder")))
-                };
-                material::empty_state(ui, &self.theme, icon, title, hint);
+            if self.is_split() {
+                self.render_split(ui);
             } else {
-                // No fade between the views: switching is instant
-                match self.view_mode {
-                    ViewMode::List => self.render_list_view(ui),
-                    ViewMode::Grid => self.render_grid_view(ui),
-                }
+                let scope = egui::UiBuilder::new().scope_id(split::pane_ui_id(self.live_pane_id()));
+                ui.scope_builder(scope, |ui| self.render_live_pane(ui));
             }
         });
         self.render_selection_pill(&ctx, central.response.rect);
@@ -2893,6 +2850,78 @@ impl SkiApp {
     }
 
     /// One fixed-height row: every control is `CONTROL_HEIGHT` tall and centered on the same axis.
+    /// The folder on show, with its filter bar, empty states and the listing itself.
+    pub(super) fn render_live_pane(&mut self, ui: &mut egui::Ui) {
+        let background = ui.interact(ui.max_rect(), ui.make_persistent_id("list_background"), egui::Sense::click_and_drag());
+        if background.secondary_clicked() && self.search_query.trim().is_empty() && !self.in_recent()
+            && let Some(pos) = background.interact_pointer_pos() {
+                self.open_menu(ui.ctx(), pos, MenuTarget::Folder);
+            }
+        if background.clicked() && self.drag_select.is_none() && !self.selection.is_empty() {
+            self.selection.clear();
+            self.selected_index = None;
+            self.anchor = None;
+            self.last_cursor = None;
+        }
+
+        let pinch = ui.input(|i| i.zoom_delta());
+        if pinch != 1.0 && ui.rect_contains_pointer(ui.max_rect()) {
+            self.zoom_accum += pinch.ln();
+            if self.zoom_accum.abs() >= 0.12 {
+                let delta = if self.zoom_accum > 0.0 { 1 } else { -1 };
+                self.zoom_accum = 0.0;
+                self.zoom_icons(delta);
+            }
+        }
+
+        let show_filter_bar = !self.search_query.trim().is_empty() || self.type_filter != TypeFilter::All;
+        material::collapsible(ui, "filter_bar_collapse", show_filter_bar, |ui| {
+            self.render_filter_bar(ui);
+        });
+
+        if self.settings.swipe_navigation && self.chooser.is_none() {
+            let (scroll, now) = ui.input(|i| (i.smooth_scroll_delta, i.time));
+            // Over the listing, below the filter bar, and not while files are being dragged or selected
+            let over = ui.rect_contains_pointer(ui.available_rect_before_wrap()) && self.dnd.is_none() && self.drag_select.is_none();
+            match self.swipe.feed(if over { scroll } else { egui::Vec2::ZERO }, now) {
+                Some(Swipe::Back) => self.go_back(),
+                Some(Swipe::Forward) => self.go_forward(),
+                None => {}
+            }
+        }
+
+        if let Some(err) = &self.error_message {
+            material::empty_state(ui, &self.theme, icons::INFO, tr("This folder can't be opened"), Some(err));
+        } else if self.items.is_empty() {
+            let (icon, title, hint) = if self.loading {
+                (icons::FOLDER, tr("Loading…"), None)
+            } else if !self.search_query.trim().is_empty() {
+                if self.search.is_running() {
+                    (icons::SEARCH, tr("Searching…"), None)
+                } else {
+                    (icons::SEARCH_OFF, tr("No results"), Some(if self.type_filter == TypeFilter::All { tr("Try a different name") } else { tr("Try a different name or file type") }))
+                }
+            } else if self.in_bookmarks() {
+                (icons::HEART, tr("No bookmarks yet"), Some(tr("Mark files and folders with a heart to find them here")))
+            } else if self.in_recent() {
+                (icons::RECENT, tr("Nothing recent yet"), Some(tr("Files you open show up here")))
+            } else if self.in_trash() {
+                (icons::TRASH, tr("The trash is empty"), Some(tr("Deleted files end up here")))
+            } else if self.type_filter != TypeFilter::All {
+                (icons::SEARCH_OFF, tr("Nothing matches"), Some(tr("Try another file type in the view options")))
+            } else {
+                (icons::FOLDER, tr("This folder is empty"), Some(tr("Right-click to create a file or folder")))
+            };
+            material::empty_state(ui, &self.theme, icon, title, hint);
+        } else {
+            // No fade between the views: switching is instant
+            match self.view_mode {
+                ViewMode::List => self.render_list_view(ui),
+                ViewMode::Grid => self.render_grid_view(ui),
+            }
+        }
+    }
+
     fn render_top_bar(&mut self, ui: &mut egui::Ui, sidebar_visible: bool) {
         let gap = 6.0;
 
@@ -2910,7 +2939,7 @@ impl SkiApp {
                 let (mut show_view, mut show_search_btn, mut show_nav) = (true, !sidebar_visible, true);
                 let needed = |view: bool, search: bool, nav: bool| {
                     let menu = if sidebar_visible { 0.0 } else { button_w };
-                    TITLE_MIN + TITLE_GAP + menu + if view { material::SPLIT_BUTTON_W + gap } else { 0.0 } + if search { button_w } else { 0.0 } + if nav { nav_w } else { 0.0 }
+                    TITLE_MIN + TITLE_GAP + menu + if view { material::SPLIT_BUTTON_W + gap + button_w } else { 0.0 } + if search { button_w } else { 0.0 } + if nav { nav_w } else { 0.0 }
                 };
                 let room = ui.available_width();
                 if needed(show_view, show_search_btn, show_nav) > room {
@@ -2938,7 +2967,7 @@ impl SkiApp {
                 // Search lives in the sidebar; without a sidebar it becomes a header button.
                 let show_jobs = !self.engine.jobs.is_empty();
                 let jobs_w = if show_jobs { button_w } else { 0.0 };
-                let right_w = CLOSE_GAP + 24.0 + jobs_w + if sidebar_visible { 0.0 } else { button_w } + if show_search_btn { button_w } else { 0.0 } + if show_view { material::SPLIT_BUTTON_W } else { 0.0 };
+                let right_w = CLOSE_GAP + 24.0 + jobs_w + if sidebar_visible { 0.0 } else { button_w } + if show_search_btn { button_w } else { 0.0 } + if show_view { material::SPLIT_BUTTON_W + button_w } else { 0.0 };
                 // The pill fills the room between the controls while the window is small; once that room
                 // exceeds TITLE_MAX it stops growing and stays centered, apart from the controls on both sides
                 let left_x = ui.cursor().left();
@@ -3000,6 +3029,13 @@ impl SkiApp {
 
                 if show_jobs {
                     self.jobs_button(ui);
+                    ui.add_space(gap);
+                }
+                if show_view && self.chooser.is_none() {
+                    let (tip, accent) = if self.is_split() { (tr("Close split view"), Some(self.theme.mauve)) } else { (tr("Split view"), None) };
+                    if material::icon_button_tinted(ui, "btn_split", icons::VIEW_COLUMN, &self.theme, true, tip, accent).clicked() {
+                        self.toggle_split();
+                    }
                     ui.add_space(gap);
                 }
                 if show_view {
@@ -3744,6 +3780,7 @@ impl SkiApp {
                 self.apply_sort();
             }
 
+        let scroll_to = self.partner_scroll_to.take().filter(|_| self.split_drawing_partner);
         let cut: &[PathBuf] = match &self.clipboard {
             Some((paths, true)) => paths,
             _ => &[],
@@ -3753,8 +3790,8 @@ impl SkiApp {
         let mut menu_at: Option<(egui::Pos2, MenuTarget)> = None;
         let mut item_rects: Vec<(usize, egui::Rect)> = Vec::with_capacity(self.items.len());
         let mut scroll_delta = 0.0;
-        let tab_scroll_id = ("files_scroll", self.tabs[self.active_tab].id);
-        let scroll_out = egui::ScrollArea::vertical().id_salt(tab_scroll_id).auto_shrink([false, false]).show(ui, |ui| {
+        let tab_scroll_id = ("files_scroll", self.live_pane_id());
+        let scroll_out = split::files_scroll_area(tab_scroll_id, scroll_to).show(ui, |ui| {
             let gap = 1.0;
             let width = ui.available_width();
             // The whole column is taken at once and every row sits at a position computed from its index,
@@ -3842,6 +3879,7 @@ impl SkiApp {
         let grid_lines = self.settings.grid_name_lines as usize;
         let show_thumbs = self.settings.show_thumbnails;
 
+        let scroll_to = self.partner_scroll_to.take().filter(|_| self.split_drawing_partner);
         let cut: &[PathBuf] = match &self.clipboard {
             Some((paths, true)) => paths,
             _ => &[],
@@ -3851,8 +3889,8 @@ impl SkiApp {
         let mut menu_at: Option<(egui::Pos2, MenuTarget)> = None;
         let mut item_rects: Vec<(usize, egui::Rect)> = Vec::with_capacity(self.items.len());
         let mut scroll_delta = 0.0;
-        let tab_scroll_id = ("files_scroll", self.tabs[self.active_tab].id);
-        let scroll_out = egui::ScrollArea::vertical().id_salt(tab_scroll_id).auto_shrink([false, false]).show(ui, |ui| {
+        let tab_scroll_id = ("files_scroll", self.live_pane_id());
+        let scroll_out = split::files_scroll_area(tab_scroll_id, scroll_to).show(ui, |ui| {
             let spacing = 4.0;
             let cols = ((ui.available_width() + spacing) / (cell.x + spacing)).floor().max(1.0) as usize;
             // Leftover width is shared between the columns, so the grid fills the view like Nautilus does
@@ -4758,6 +4796,7 @@ impl SkiApp {
             MenuAction::Duplicate(paths) => self.duplicate(paths),
             MenuAction::MakeLink(paths) => self.make_links(paths),
             MenuAction::OpenTerminal(path) => self.open_terminal(&path),
+            MenuAction::ToggleSplit => self.toggle_split(),
             MenuAction::OpenAsAdmin(path) => self.open_as_admin(&path),
             MenuAction::InvertSelection => self.invert_selection(),
             MenuAction::SelectPattern => self.open_select_pattern(),
@@ -5085,6 +5124,7 @@ impl SkiApp {
                     mark.extend(pin_entry(here));
                     mark.push(icon_entry(here));
                     mark.push((icons::TERMINAL, tr("Open in terminal"), MenuAction::OpenTerminal(here.clone())));
+                    mark.push((icons::VIEW_COLUMN, if self.is_split() { tr("Close split view") } else { tr("Split view") }, MenuAction::ToggleSplit));
                     mark.push((icons::APPS, tr("Open with…"), MenuAction::OpenWith(here.clone())));
                     mark.extend(admin_entry(here));
                     mark
@@ -5250,6 +5290,7 @@ impl SkiApp {
             MenuAction::NewFolder => A::NewFolder,
             MenuAction::NewFile => A::NewFile,
             MenuAction::Refresh => A::Refresh,
+            MenuAction::ToggleSplit => A::ToggleSplit,
             MenuAction::NewWindow => A::NewWindow,
             MenuAction::NewTab => A::NewTab,
             MenuAction::Duplicate(_) => A::Duplicate,
