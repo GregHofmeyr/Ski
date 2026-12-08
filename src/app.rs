@@ -2936,10 +2936,11 @@ impl SkiApp {
                 // then search, then back / forward. The path and the main menu stay.
                 let nav_w = 2.0 * CONTROL_HEIGHT + TITLE_GAP;
                 let button_w = CONTROL_HEIGHT + gap;
+                let split_w = self.split_button_room(button_w);
                 let (mut show_view, mut show_search_btn, mut show_nav) = (true, !sidebar_visible, true);
                 let needed = |view: bool, search: bool, nav: bool| {
                     let menu = if sidebar_visible { 0.0 } else { button_w };
-                    TITLE_MIN + TITLE_GAP + menu + if view { material::SPLIT_BUTTON_W + gap + button_w } else { 0.0 } + if search { button_w } else { 0.0 } + if nav { nav_w } else { 0.0 }
+                    TITLE_MIN + TITLE_GAP + menu + if view { material::SPLIT_BUTTON_W + gap + split_w } else { 0.0 } + if search { button_w } else { 0.0 } + if nav { nav_w } else { 0.0 }
                 };
                 let room = ui.available_width();
                 if needed(show_view, show_search_btn, show_nav) > room {
@@ -2967,7 +2968,7 @@ impl SkiApp {
                 // Search lives in the sidebar; without a sidebar it becomes a header button.
                 let show_jobs = !self.engine.jobs.is_empty();
                 let jobs_w = if show_jobs { button_w } else { 0.0 };
-                let right_w = CLOSE_GAP + 24.0 + jobs_w + if sidebar_visible { 0.0 } else { button_w } + if show_search_btn { button_w } else { 0.0 } + if show_view { material::SPLIT_BUTTON_W + button_w } else { 0.0 };
+                let right_w = CLOSE_GAP + 24.0 + jobs_w + if sidebar_visible { 0.0 } else { button_w } + if show_search_btn { button_w } else { 0.0 } + if show_view { material::SPLIT_BUTTON_W + split_w } else { 0.0 };
                 // The pill fills the room between the controls while the window is small; once that room
                 // exceeds TITLE_MAX it stops growing and stays centered, apart from the controls on both sides
                 let left_x = ui.cursor().left();

@@ -284,6 +284,11 @@ impl SkiApp {
         }
     }
 
+    /// The room the split button takes in the top bar: none in the file dialog, which has no split.
+    pub(super) fn split_button_room(&self, button_w: f32) -> f32 {
+        if self.chooser.is_none() { button_w } else { 0.0 }
+    }
+
     /// Take the Switch pane keys out of the input before egui sees them, so egui doesn't move the
     /// keyboard focus with Tab; they are acted on in `handle_split_keys`. Only while a split tab is on
     /// screen and nothing (a text field, a button reached with Tab, a dialog or menu) has the keyboard.
@@ -336,7 +341,7 @@ impl SkiApp {
         }
         let Some(items) = split.partner.items.as_ref() else { return };
         for (idx, row) in &split.partner_rows {
-            if let Some(item) = items.get(*idx).filter(|i| i.is_dir) {
+            if let Some(item) = items.get(*idx).filter(|i| i.is_dir && row.intersects(rect)) {
                 self.drop_zones.push(dnd::DropZone { rect: row.intersect(rect), dest: item.path.clone() });
             }
         }
@@ -553,6 +558,32 @@ mod tests {
         app.intercept_switch_pane(&ctx, &mut egui::RawInput::default());
         assert!(!app.switch_pane_pending);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn partner_drop_zones_skip_folders_scrolled_out_of_view() {
+        let (mut app, _base) = split_app("zones_in_view");
+        app.toggle_split();
+        let pane = egui::Rect::from_min_size(egui::pos2(600.0, 0.0), egui::vec2(600.0, 800.0));
+        let split = app.tabs[app.active_tab].split.as_mut().unwrap();
+        let inner = split.partner.items.as_ref().unwrap().iter().position(|i| i.name == "inner").unwrap();
+        split.partner_rect = pane;
+        split.partner_rows = vec![(inner, egui::Rect::from_min_size(egui::pos2(600.0, 5000.0), egui::vec2(600.0, 40.0)))];
+        app.drop_zones.clear();
+        app.push_partner_drop_zones();
+        assert_eq!(app.drop_zones.len(), 1, "only the pane itself; the folder row is out of view");
+    }
+
+    #[test]
+    fn split_button_takes_no_room_in_the_file_dialog() {
+        let (mut app, _base) = split_app("button_room");
+        assert_eq!(app.split_button_room(30.0), 30.0);
+        let spec = crate::chooser::Spec {
+            mode: crate::chooser::Mode::Open, multiple: false, title: None, accept_label: None, folder: None, name: None,
+            files: Vec::new(), filters: Vec::new(), current_filter: 0, parent: None, app_id: None, choices: Vec::new(),
+        };
+        app.chooser = Some(crate::chooser::Chooser::new(spec));
+        assert_eq!(app.split_button_room(30.0), 0.0);
     }
 
     #[test]
