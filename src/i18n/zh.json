@@ -838,5 +838,6 @@
   "It holds no filesystem that can be mounted": "其中没有可挂载的文件系统",
   "Split view": "分屏视图",
   "Switch pane": "切换窗格",
-  "Click to show": "点击以显示"
+  "Click to show": "点击以显示",
+  "Close split view": "关闭分屏视图"
 }

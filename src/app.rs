@@ -108,6 +108,8 @@ struct ContextMenu {
 enum MenuAction {
     /// A greyed-out entry; the text says why it can't be used.
     Unavailable(&'static str),
+    /// Split the tab, or go back to one folder.
+    ToggleSplit,
     Open(FileItem),
     OpenPath(PathBuf),
     OpenInNewTab(PathBuf),
@@ -738,6 +740,8 @@ pub struct SkiApp {
     active_tab: usize,
     /// The parked side of a split is being drawn, so ids and scroll positions are its own.
     split_drawing_partner: bool,
+    /// A Switch pane key was taken from the input before egui could move the keyboard focus with it.
+    switch_pane_pending: bool,
     /// Tabs that were closed with the place they had, the latest last, for "Reopen closed tab".
     closed_tabs: Vec<(usize, tabs::TabState)>,
     next_tab_id: u64,
@@ -893,6 +897,7 @@ impl SkiApp {
             tabs: vec![TabSlot::live(0)],
             active_tab: 0,
             split_drawing_partner: false,
+            switch_pane_pending: false,
             closed_tabs: Vec::new(),
             next_tab_id: 1,
             tab_enter: None,
@@ -2389,6 +2394,9 @@ impl SkiApp {
             self.make_links(self.selected_paths());
             handled = true;
         }
+        if self.handle_split_keys(ctx) {
+            handled = true;
+        }
         if !self.picking() && self.is_act_pressed(ctx, crate::keymap::Action::OpenTerminal) {
             let here = self.current_path.clone();
             self.open_terminal(&here);
@@ -2609,7 +2617,8 @@ impl eframe::App for SkiApp {
         [0.0; 4]
     }
 
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.intercept_switch_pane(ctx, raw_input);
         // egui-winit's clipboard shortcuts are off (main.rs): the shortcuts become clipboard events
         // here, a paste carrying the system clipboard's text. This runs for every window, Settings
         // and the pickers too
@@ -2924,7 +2933,7 @@ impl SkiApp {
                 let (mut show_view, mut show_search_btn, mut show_nav) = (true, !sidebar_visible, true);
                 let needed = |view: bool, search: bool, nav: bool| {
                     let menu = if sidebar_visible { 0.0 } else { button_w };
-                    TITLE_MIN + TITLE_GAP + menu + if view { material::SPLIT_BUTTON_W + gap } else { 0.0 } + if search { button_w } else { 0.0 } + if nav { nav_w } else { 0.0 }
+                    TITLE_MIN + TITLE_GAP + menu + if view { material::SPLIT_BUTTON_W + gap + button_w } else { 0.0 } + if search { button_w } else { 0.0 } + if nav { nav_w } else { 0.0 }
                 };
                 let room = ui.available_width();
                 if needed(show_view, show_search_btn, show_nav) > room {
@@ -2952,7 +2961,7 @@ impl SkiApp {
                 // Search lives in the sidebar; without a sidebar it becomes a header button.
                 let show_jobs = !self.engine.jobs.is_empty();
                 let jobs_w = if show_jobs { button_w } else { 0.0 };
-                let right_w = CLOSE_GAP + 24.0 + jobs_w + if sidebar_visible { 0.0 } else { button_w } + if show_search_btn { button_w } else { 0.0 } + if show_view { material::SPLIT_BUTTON_W } else { 0.0 };
+                let right_w = CLOSE_GAP + 24.0 + jobs_w + if sidebar_visible { 0.0 } else { button_w } + if show_search_btn { button_w } else { 0.0 } + if show_view { material::SPLIT_BUTTON_W + button_w } else { 0.0 };
                 // The pill fills the room between the controls while the window is small; once that room
                 // exceeds TITLE_MAX it stops growing and stays centered, apart from the controls on both sides
                 let left_x = ui.cursor().left();
@@ -3014,6 +3023,13 @@ impl SkiApp {
 
                 if show_jobs {
                     self.jobs_button(ui);
+                    ui.add_space(gap);
+                }
+                if show_view && self.chooser.is_none() {
+                    let (tip, accent) = if self.is_split() { (tr("Close split view"), Some(self.theme.mauve)) } else { (tr("Split view"), None) };
+                    if material::icon_button_tinted(ui, "btn_split", icons::VIEW_COLUMN, &self.theme, true, tip, accent).clicked() {
+                        self.toggle_split();
+                    }
                     ui.add_space(gap);
                 }
                 if show_view {
@@ -4772,6 +4788,7 @@ impl SkiApp {
             MenuAction::Duplicate(paths) => self.duplicate(paths),
             MenuAction::MakeLink(paths) => self.make_links(paths),
             MenuAction::OpenTerminal(path) => self.open_terminal(&path),
+            MenuAction::ToggleSplit => self.toggle_split(),
             MenuAction::OpenAsAdmin(path) => self.open_as_admin(&path),
             MenuAction::InvertSelection => self.invert_selection(),
             MenuAction::SelectPattern => self.open_select_pattern(),
@@ -5099,6 +5116,7 @@ impl SkiApp {
                     mark.extend(pin_entry(here));
                     mark.push(icon_entry(here));
                     mark.push((icons::TERMINAL, tr("Open in terminal"), MenuAction::OpenTerminal(here.clone())));
+                    mark.push((icons::VIEW_COLUMN, if self.is_split() { tr("Close split view") } else { tr("Split view") }, MenuAction::ToggleSplit));
                     mark.push((icons::APPS, tr("Open with…"), MenuAction::OpenWith(here.clone())));
                     mark.extend(admin_entry(here));
                     mark
@@ -5264,6 +5282,7 @@ impl SkiApp {
             MenuAction::NewFolder => A::NewFolder,
             MenuAction::NewFile => A::NewFile,
             MenuAction::Refresh => A::Refresh,
+            MenuAction::ToggleSplit => A::ToggleSplit,
             MenuAction::NewWindow => A::NewWindow,
             MenuAction::NewTab => A::NewTab,
             MenuAction::Duplicate(_) => A::Duplicate,

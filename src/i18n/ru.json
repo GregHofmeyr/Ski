@@ -838,5 +838,6 @@
   "It holds no filesystem that can be mounted": "На нём нет файловой системы, которую можно смонтировать",
   "Split view": "Разделить окно",
   "Switch pane": "Переключить панель",
-  "Click to show": "Нажмите, чтобы показать"
+  "Click to show": "Нажмите, чтобы показать",
+  "Close split view": "Закрыть разделение"
 }

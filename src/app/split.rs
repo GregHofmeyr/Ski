@@ -210,6 +210,39 @@ impl SkiApp {
         }
     }
 
+    /// Take the Switch pane keys out of the input before egui sees them, so egui doesn't move the
+    /// keyboard focus with Tab; they are acted on in `handle_split_keys`. Only while a split tab is on
+    /// screen and nothing (a text field, a button reached with Tab, a dialog or menu) has the keyboard.
+    pub(super) fn intercept_switch_pane(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if !self.is_split() || self.picking() || self.dialog.is_some() || self.menu.is_some() || self.capturing_key || ctx.memory(|m| m.focused()).is_some() {
+            return;
+        }
+        let keys: Vec<(egui::Key, egui::Modifiers)> =
+            crate::keymap::bindings(&self.settings.keybinds, crate::keymap::Action::SwitchPane).iter().filter_map(|b| crate::keymap::parse_binding(b)).collect();
+        let mut taken = false;
+        raw.events.retain(|event| {
+            let egui::Event::Key { key, pressed, modifiers, .. } = event else { return true };
+            let ours = keys.iter().any(|(k, m)| k == key && modifiers.command == m.command && modifiers.alt == m.alt && modifiers.shift == m.shift);
+            taken |= ours && *pressed;
+            !ours
+        });
+        self.switch_pane_pending |= taken;
+    }
+
+    /// Split view's keys, from the keyboard handler: toggle the split, and switch panes. True when one acted.
+    pub(super) fn handle_split_keys(&mut self, ctx: &egui::Context) -> bool {
+        let mut acted = false;
+        if std::mem::take(&mut self.switch_pane_pending) && self.is_split() {
+            self.focus_other_pane();
+            acted = true;
+        }
+        if !self.picking() && self.is_act_pressed(ctx, crate::keymap::Action::ToggleSplit) {
+            self.toggle_split();
+            acted = true;
+        }
+        acted
+    }
+
     /// Let files be dropped on the parked side: anywhere on it moves them to its folder, and on one of
     /// its folders into that folder. Zones pushed later win, so the folders go after the pane.
     pub(super) fn push_partner_drop_zones(&mut self) {
@@ -487,6 +520,40 @@ mod tests {
         app.tabs[app.active_tab].split.as_mut().unwrap().partner_rows.clear();
         app.push_partner_drop_zones();
         assert!(app.drop_target(egui::pos2(700.0, 100.0), &items).is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn key_event(key: egui::Key, pressed: bool) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE }
+    }
+
+    #[test]
+    fn switch_pane_keys_are_taken_before_egui_sees_them() {
+        let (mut app, base) = split_app("keys");
+        let ctx = app.ctx.clone();
+        let mut raw = egui::RawInput { events: vec![key_event(egui::Key::Tab, true), key_event(egui::Key::Tab, false), key_event(egui::Key::A, true)], ..Default::default() };
+        app.intercept_switch_pane(&ctx, &mut raw);
+        assert_eq!(raw.events.len(), 3, "unsplit: Tab is left alone");
+        assert!(!app.switch_pane_pending);
+
+        app.toggle_split();
+        app.intercept_switch_pane(&ctx, &mut raw);
+        assert_eq!(raw.events, vec![key_event(egui::Key::A, true)], "split: Tab press and release are taken");
+        assert!(app.switch_pane_pending);
+
+        let mut raw = egui::RawInput { events: vec![key_event(egui::Key::F6, true)], ..Default::default() };
+        app.switch_pane_pending = false;
+        app.intercept_switch_pane(&ctx, &mut raw);
+        assert!(raw.events.is_empty() && app.switch_pane_pending, "F6 too");
+
+        // A dialog keeps its Tab
+        app.switch_pane_pending = false;
+        app.menu = None;
+        app.dialog = Some(Dialog::Shortcuts);
+        let mut raw = egui::RawInput { events: vec![key_event(egui::Key::Tab, true)], ..Default::default() };
+        app.intercept_switch_pane(&ctx, &mut raw);
+        assert_eq!(raw.events.len(), 1);
+        assert!(!app.switch_pane_pending);
         let _ = std::fs::remove_dir_all(&base);
     }
 

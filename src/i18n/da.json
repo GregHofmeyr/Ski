@@ -838,5 +838,6 @@
   "It holds no filesystem that can be mounted": "Det indeholder intet filsystem, der kan monteres",
   "Split view": "Delt visning",
   "Switch pane": "Skift rude",
-  "Click to show": "Klik for at vise"
+  "Click to show": "Klik for at vise",
+  "Close split view": "Luk delt visning"
 }
