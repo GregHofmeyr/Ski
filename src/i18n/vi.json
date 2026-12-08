@@ -837,5 +837,6 @@
   "The drive is locked": "Ổ đĩa đang bị khóa",
   "It holds no filesystem that can be mounted": "Không có hệ thống tệp nào để gắn kết",
   "Split view": "Chia đôi khung nhìn",
-  "Switch pane": "Chuyển khung"
+  "Switch pane": "Chuyển khung",
+  "Click to show": "Nhấn để hiển thị"
 }

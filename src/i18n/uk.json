@@ -837,5 +837,6 @@
   "The drive is locked": "Диск заблоковано",
   "It holds no filesystem that can be mounted": "На ньому немає файлової системи, яку можна змонтувати",
   "Split view": "Розділити вікно",
-  "Switch pane": "Перемкнути панель"
+  "Switch pane": "Перемкнути панель",
+  "Click to show": "Натисніть, щоб показати"
 }

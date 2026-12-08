@@ -837,5 +837,6 @@
   "The drive is locked": "Das Laufwerk ist gesperrt",
   "It holds no filesystem that can be mounted": "Es enthält kein Dateisystem, das eingehängt werden kann",
   "Split view": "Geteilte Ansicht",
-  "Switch pane": "Bereich wechseln"
+  "Switch pane": "Bereich wechseln",
+  "Click to show": "Zum Anzeigen klicken"
 }

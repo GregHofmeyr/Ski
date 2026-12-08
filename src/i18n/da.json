@@ -837,5 +837,6 @@
   "The drive is locked": "Drevet er låst",
   "It holds no filesystem that can be mounted": "Det indeholder intet filsystem, der kan monteres",
   "Split view": "Delt visning",
-  "Switch pane": "Skift rude"
+  "Switch pane": "Skift rude",
+  "Click to show": "Klik for at vise"
 }
