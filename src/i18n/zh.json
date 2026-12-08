@@ -842,5 +842,8 @@
   "Close split view": "关闭分屏视图",
   "Terminal pane": "终端面板",
   "Open terminal pane": "打开终端面板",
-  "Close terminal pane": "关闭终端面板"
+  "Close terminal pane": "关闭终端面板",
+  "A command is still running in the terminal": "终端中仍有命令在运行",
+  "Closing the terminal stops it.": "关闭终端会停止它。",
+  "Close anyway": "仍然关闭"
 }

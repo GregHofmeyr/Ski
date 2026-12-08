@@ -265,6 +265,10 @@ impl SkiApp {
         if idx >= self.tabs.len() {
             return;
         }
+        let id = self.tabs[idx].id;
+        if self.ask_before_closing_terminal(idx, super::terminal_pane::TerminalClose::Tab(id)) {
+            return;
+        }
         if self.tabs.len() == 1 {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;

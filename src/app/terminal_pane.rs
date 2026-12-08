@@ -11,7 +11,8 @@ use std::sync::mpsc;
 
 use eframe::egui;
 
-use super::SkiApp;
+use super::{ConfirmAction, Dialog, SkiApp};
+use crate::i18n::tr;
 use crate::ui::theme::SerpantinumTheme;
 
 /// The `.zshrc` Ski writes into its `ZDOTDIR`; the user's own is sourced, never edited.
@@ -148,6 +149,19 @@ impl TerminalPane {
     }
 }
 
+/// What closes a terminal that is running a command, held while Ski asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TerminalClose {
+    /// F4 or the menu: just the terminal.
+    Pane,
+    /// Unsplitting the tab.
+    Split,
+    /// Closing the tab with this id.
+    Tab(u64),
+    /// Closing the window.
+    Window,
+}
+
 fn hex(c: egui::Color32) -> String {
     format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())
 }
@@ -184,9 +198,10 @@ impl SkiApp {
         if self.picking() {
             return;
         }
-        if let Some(split) = self.tabs[self.active_tab].split.as_mut().filter(|s| s.terminal.is_some()) {
-            split.terminal = None;
-            split.terminal_focused = false;
+        if self.tabs[self.active_tab].split.as_ref().is_some_and(|s| s.terminal.is_some()) {
+            if !self.ask_before_closing_terminal(self.active_tab, TerminalClose::Pane) {
+                self.drop_terminal();
+            }
             return;
         }
         if !self.is_split() {
@@ -209,6 +224,83 @@ impl SkiApp {
             }
             Err(err) => self.set_toast(err.to_string()),
         }
+    }
+
+    /// Close the terminal on screen; the folder beside it comes back.
+    fn drop_terminal(&mut self) {
+        if let Some(split) = self.tabs[self.active_tab].split.as_mut() {
+            split.terminal = None;
+            split.terminal_focused = false;
+        }
+    }
+
+    /// When tab `idx` holds a terminal running a command, ask before `then` closes it. True when asking.
+    pub(super) fn ask_before_closing_terminal(&mut self, idx: usize, then: TerminalClose) -> bool {
+        if !self.tabs[idx].split.as_ref().and_then(|s| s.terminal.as_ref()).is_some_and(TerminalPane::is_busy) {
+            return false;
+        }
+        self.ask_to_close_terminals(then);
+        true
+    }
+
+    fn ask_to_close_terminals(&mut self, then: TerminalClose) {
+        self.dialog = Some(Dialog::Confirm {
+            title: tr("A command is still running in the terminal").to_owned(),
+            body: tr("Closing the terminal stops it.").to_owned(),
+            confirm: tr("Close anyway").to_owned(),
+            action: ConfirmAction::CloseTerminal(then),
+        });
+    }
+
+    /// "Close anyway": drop the terminal, then do what was asked.
+    pub(super) fn close_terminal_anyway(&mut self, what: TerminalClose) {
+        match what {
+            TerminalClose::Pane => self.drop_terminal(),
+            TerminalClose::Split => {
+                self.drop_terminal();
+                self.toggle_split();
+            }
+            TerminalClose::Tab(id) => {
+                if let Some(idx) = self.tabs.iter().position(|t| t.id == id) {
+                    if let Some(split) = self.tabs[idx].split.as_mut() {
+                        split.terminal = None;
+                        split.terminal_focused = false;
+                    }
+                    let ctx = self.ctx.clone();
+                    self.close_tab(&ctx, idx);
+                }
+            }
+            TerminalClose::Window => {
+                self.drop_all_terminals();
+                self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    fn drop_all_terminals(&mut self) {
+        for split in self.tabs.iter_mut().filter_map(|t| t.split.as_mut()) {
+            split.terminal = None;
+            split.terminal_focused = false;
+        }
+    }
+
+    /// The window was asked to close: with a command running in any tab's terminal the close
+    /// waits for an answer (true); otherwise the terminals end with the window.
+    pub(super) fn close_window_terminals(&mut self, ctx: &egui::Context) -> bool {
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return false;
+        }
+        let busy = self.tabs.iter().filter_map(|t| t.split.as_ref()).filter_map(|s| s.terminal.as_ref()).any(TerminalPane::is_busy);
+        if busy {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            let asking = matches!(&self.dialog, Some(Dialog::Confirm { action: ConfirmAction::CloseTerminal(_), .. }));
+            if !asking {
+                self.ask_to_close_terminals(TerminalClose::Window);
+            }
+            return true;
+        }
+        self.drop_all_terminals();
+        false
     }
 
     /// The tab on screen shows a terminal and it has the keyboard.
@@ -593,6 +685,109 @@ mod tests {
         let pane = split(&app).terminal.as_ref().unwrap();
         assert!(eventually(2.0, || shell_cwd(pane).as_deref() == Some(base.join("b").as_path())));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    impl crate::app::SkiApp {
+        /// Press "Close anyway" in the terminal question.
+        fn confirm_close_terminal(&mut self) {
+            match self.dialog.take() {
+                Some(crate::app::Dialog::Confirm { action: crate::app::ConfirmAction::CloseTerminal(what), .. }) => self.close_terminal_anyway(what),
+                other => panic!("no terminal question: {:?}", other.is_some()),
+            }
+        }
+    }
+
+    /// A split with a real zsh terminal running `sleep`, so it counts as busy.
+    fn busy_app(name: &str) -> Option<(crate::app::SkiApp, PathBuf, i32)> {
+        let (mut app, base) = app_in(name);
+        let home = temp(&format!("{name}_home"));
+        app.toggle_terminal();
+        let mut pane = test_zsh(20, &base.join("a"), &home)?;
+        assert!(wait_for_text(&mut pane.backend, "ski-ready", 3));
+        type_in(&mut pane, "sleep 30\r");
+        assert!(eventually(2.0, || pane.is_busy()));
+        let pid = pane.shell_pid();
+        app.tabs[app.active_tab].split.as_mut().unwrap().terminal = Some(pane);
+        Some((app, base, pid))
+    }
+
+    fn asks_about_terminal(app: &crate::app::SkiApp) -> bool {
+        matches!(&app.dialog, Some(crate::app::Dialog::Confirm { action: crate::app::ConfirmAction::CloseTerminal(_), .. }))
+    }
+
+    #[test]
+    fn busy_terminal_asks_before_f4_closes_it() {
+        let Some((mut app, base, _)) = busy_app("busy_f4") else { return };
+        app.toggle_terminal();
+        assert!(asks_about_terminal(&app), "asked first");
+        assert!(split(&app).terminal.is_some(), "still open while asking");
+        app.confirm_close_terminal();
+        assert!(split(&app).terminal.is_none(), "Close anyway closed it");
+        // Unsplitting asks too
+        let Some((mut app, _, _)) = busy_app("busy_unsplit") else { return };
+        app.toggle_split();
+        assert!(asks_about_terminal(&app) && app.is_split());
+        app.confirm_close_terminal();
+        assert!(!app.is_split());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn busy_terminal_asks_before_its_tab_closes() {
+        let Some((mut app, base, pid)) = busy_app("busy_tab") else { return };
+        let ctx = app.ctx.clone();
+        let busy_tab = app.active_tab;
+        app.new_tab(base.join("b"));
+        app.switch_tab(busy_tab);
+        assert_eq!(app.tabs.len(), 2);
+        app.close_tab(&ctx, busy_tab);
+        assert!(asks_about_terminal(&app) && app.tabs.len() == 2, "asked first");
+        app.confirm_close_terminal();
+        assert_eq!(app.tabs.len(), 1, "Close anyway closed the tab");
+        assert!(eventually(2.0, || unsafe { libc::kill(pid, 0) } != 0), "its shell ended");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn idle_terminal_closes_without_asking() {
+        let (mut app, base) = app_in("idle_close");
+        app.toggle_terminal();
+        app.toggle_terminal();
+        assert!(app.dialog.is_none() && split(&app).terminal.is_none());
+        app.toggle_terminal();
+        app.toggle_split();
+        assert!(app.dialog.is_none() && !app.is_split());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn close_request_frame(app: &mut crate::app::SkiApp) -> Vec<egui::ViewportCommand> {
+        let ctx = app.ctx.clone();
+        let mut raw = egui::RawInput::default();
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+        let mut out = ctx.run_ui(raw, |ui| {
+            app.close_window_terminals(ui.ctx());
+        });
+        out.textures_delta.clear();
+        out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.commands.clone()).unwrap_or_default()
+    }
+
+    #[test]
+    fn window_close_drops_all_terminals() {
+        let Some((mut app, base, pid)) = busy_app("busy_window") else { return };
+        let commands = close_request_frame(&mut app);
+        assert!(commands.contains(&egui::ViewportCommand::CancelClose), "held while asking: {commands:?}");
+        assert!(asks_about_terminal(&app));
+        app.confirm_close_terminal();
+        assert!(app.tabs.iter().all(|t| t.split.as_ref().is_none_or(|s| s.terminal.is_none())), "every terminal dropped");
+        assert!(eventually(2.0, || unsafe { libc::kill(pid, 0) } != 0), "its shell ended");
+        // An idle terminal goes with its window without asking
+        let (mut app, base2) = app_in("idle_window");
+        app.toggle_terminal();
+        let commands = close_request_frame(&mut app);
+        assert!(!commands.contains(&egui::ViewportCommand::CancelClose) && app.dialog.is_none());
+        assert!(split(&app).terminal.is_none());
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&base2);
     }
 
     #[test]

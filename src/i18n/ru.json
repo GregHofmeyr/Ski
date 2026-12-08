@@ -842,5 +842,8 @@
   "Close split view": "Закрыть разделение",
   "Terminal pane": "Панель терминала",
   "Open terminal pane": "Открыть панель терминала",
-  "Close terminal pane": "Закрыть панель терминала"
+  "Close terminal pane": "Закрыть панель терминала",
+  "A command is still running in the terminal": "В терминале ещё выполняется команда",
+  "Closing the terminal stops it.": "Закрытие терминала остановит её.",
+  "Close anyway": "Всё равно закрыть"
 }

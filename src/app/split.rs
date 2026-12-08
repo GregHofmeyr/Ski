@@ -117,6 +117,9 @@ impl SkiApp {
     /// Split the tab on screen, the new side opening on the same folder; or go back to one folder,
     /// keeping the focused side.
     pub(super) fn toggle_split(&mut self) {
+        if self.ask_before_closing_terminal(self.active_tab, super::terminal_pane::TerminalClose::Split) {
+            return;
+        }
         if self.tabs[self.active_tab].split.take().is_none() {
             if self.picking() {
                 return;

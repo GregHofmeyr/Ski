@@ -410,6 +410,8 @@ pub(crate) enum ConfirmAction {
     ReplaceFile { queue: Vec<PathBuf>, answer: Vec<PathBuf> },
     /// A plugin entry that asked "are you sure?": the plugin, the entry and its files.
     Plugin(&'static str, String, Vec<PathBuf>),
+    /// A terminal is running a command: what to close once that's agreed.
+    CloseTerminal(terminal_pane::TerminalClose),
 }
 
 /// Action offered by a toast, such as undoing a move to the trash.
@@ -2716,7 +2718,9 @@ impl eframe::App for SkiApp {
         self.poll_network(&ctx);
         self.drop_zones.clear();
         self.poll_config_files(&ctx);
-        self.close_with_side_windows(&ctx);
+        if !self.close_window_terminals(&ctx) {
+            self.close_with_side_windows(&ctx);
+        }
         self.sync_settings(&ctx);
         let shown_px = match self.view_mode {
             ViewMode::Grid => self.settings.grid_size.picture_size(),
@@ -5788,8 +5792,11 @@ impl SkiApp {
         let mut close = material::dialog_header(ui, title, None, &theme, "confirm_close");
         ui.label(egui::RichText::new(body.as_str()).size(material::FONT_BODY).color(theme.subtext0));
 
-        let replacing = matches!(action, ConfirmAction::ReplaceFile { .. });
-        let icon = if replacing { icons::CHECK } else { icons::DELETE_FOREVER };
+        let icon = match action {
+            ConfirmAction::ReplaceFile { .. } => icons::CHECK,
+            ConfirmAction::CloseTerminal(_) => icons::CLOSE,
+            _ => icons::DELETE_FOREVER,
+        };
         let footer = material::dialog_footer(ui, &theme, FooterSpec { danger: true, ..FooterSpec::new("confirm", icon, confirm) });
         close |= footer.cancel;
         if footer.primary {
@@ -5797,6 +5804,7 @@ impl SkiApp {
                 ConfirmAction::DeleteForever(paths) => self.delete_forever(paths),
                 ConfirmAction::EmptyTrash => self.empty_trash(),
                 ConfirmAction::Plugin(plugin, id, paths) => self.run_plugin_confirmed(ui.ctx(), plugin, &id, &paths),
+                ConfirmAction::CloseTerminal(what) => self.close_terminal_anyway(what),
                 ConfirmAction::ReplaceFile { mut queue, answer } => {
                     if queue.is_empty() {
                         self.chooser_answer_with(&answer);

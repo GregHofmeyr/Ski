@@ -842,5 +842,8 @@
   "Close split view": "Đóng chia đôi khung nhìn",
   "Terminal pane": "Khung terminal",
   "Open terminal pane": "Mở khung terminal",
-  "Close terminal pane": "Đóng khung terminal"
+  "Close terminal pane": "Đóng khung terminal",
+  "A command is still running in the terminal": "Một lệnh vẫn đang chạy trong terminal",
+  "Closing the terminal stops it.": "Đóng terminal sẽ dừng lệnh đó.",
+  "Close anyway": "Vẫn đóng"
 }
