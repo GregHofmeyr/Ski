@@ -569,14 +569,32 @@ mod tests {
 
     /// One frame of the split with a terminal, keys handled as Ski handles them each frame.
     fn frame(app: &mut crate::app::SkiApp, events: Vec<egui::Event>) {
+        frame_with(app, events, true);
+    }
+
+    fn frame_with(app: &mut crate::app::SkiApp, events: Vec<egui::Event>, window_focused: bool) {
         let ctx = app.ctx.clone();
-        let mut raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))), events, ..Default::default() };
+        let mut raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))), events, focused: window_focused, ..Default::default() };
         eframe::App::raw_input_hook(app, &ctx, &mut raw);
         let mut out = ctx.run_ui(raw, |ui| {
             app.render_split(ui);
             app.handle_keyboard_inputs(ui.ctx());
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn typing_in_the_app_reaches_the_terminal() {
+        let (mut app, base) = app_in("typing");
+        app.toggle_terminal();
+        for _ in 0..3 {
+            frame(&mut app, vec![]);
+        }
+        // Keys sent to a window the compositor hasn't focused (as tools and tests do) still count
+        frame_with(&mut app, vec![egui::Event::Text("zq".into()), key(egui::Key::Enter, egui::Modifiers::NONE)], false);
+        let term = app.tabs[app.active_tab].split.as_mut().unwrap().terminal.as_mut().unwrap();
+        assert!(wait_for_text(&mut term.backend, "zq", 2), "typed text reached the shell: {:?}", screen_text(&mut term.backend).trim());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

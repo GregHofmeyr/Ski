@@ -154,7 +154,8 @@ impl<'a> TerminalView<'a> {
         state: &mut TerminalViewState,
     ) -> Self {
         // Ski patch: the keyboard follows the focus wherever the pointer is; the mouse needs the pointer
-        if !layout.has_focus() {
+        // (egui's `Response::has_focus` also wants the window focused; keys that did arrive are ours)
+        if !layout.ctx.memory(|m| m.has_focus(layout.id)) {
             return self;
         }
         let pointer_over = layout.contains_pointer();
