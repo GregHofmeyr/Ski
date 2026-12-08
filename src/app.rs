@@ -4117,6 +4117,10 @@ impl SkiApp {
             }
         }
 
+        // The pane that is not focused never rubber-bands, and must not pull the shared fade back down
+        if self.split_drawing_partner {
+            return was_active || self.item_drag_active();
+        }
         let rb_t = material::animate_for(ui.ctx(), egui::Id::unique("rubberband_fade"), is_active, material::ANIM_FAST);
         if rb_t > 0.01
             && let Some(rect) = self.last_rubberband

@@ -451,7 +451,8 @@ mod tests {
 
     /// One frame of the split drawn into a 1200x800 window, with `events` as that frame's input.
     fn draw_split(app: &mut SkiApp, ctx: &egui::Context, events: Vec<egui::Event>) {
-        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))), events, ..Default::default() };
+        let time = ctx.input(|i| i.time) + 1.0 / 60.0;
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))), events, time: Some(time), ..Default::default() };
         let mut out = ctx.run_ui(raw, |ui| app.render_split(ui));
         out.textures_delta.clear();
     }
@@ -584,6 +585,25 @@ mod tests {
         };
         app.chooser = Some(crate::chooser::Chooser::new(spec));
         assert_eq!(app.split_button_room(30.0), 0.0);
+    }
+
+    #[test]
+    fn rubber_band_in_the_focused_pane_fades_in_while_split() {
+        let (mut app, base) = split_app("rubberband");
+        let ctx = app.ctx.clone();
+        app.toggle_split();
+        draw_split(&mut app, &ctx, vec![]);
+        // Below the two rows of the focused (left) pane
+        let start = egui::pos2(150.0, 600.0);
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        draw_split(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true)]);
+        for step in 1..=20 {
+            draw_split(&mut app, &ctx, vec![egui::Event::PointerMoved(start + egui::vec2(4.0 * step as f32, 3.0 * step as f32))]);
+        }
+        assert!(app.drag_select.is_some(), "a rubber band is being drawn");
+        let fade = material::animate_for(&ctx, egui::Id::unique("rubberband_fade"), true, material::ANIM_FAST);
+        assert!(fade > 0.5, "the rubber band has faded in, got {fade}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
