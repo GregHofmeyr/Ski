@@ -325,7 +325,7 @@ impl SkiApp {
         self.switch_pane_pending = false;
         let typing = self.is_editing_path || self.focus_search || ctx.memory(|m| m.focused()).is_some();
         let popup = self.dialog.is_some() || self.menu.is_some() || self.jobs_popover || self.picker.is_some() || self.glyph_picker.is_some() || self.color_picker.is_some() || self.show_settings || self.theme_editor;
-        if !self.is_split() || self.picking() || popup || self.capturing_key || typing {
+        if !self.is_split() || self.picking() || popup || self.capturing_key {
             return;
         }
         let keys: Vec<(egui::Key, egui::Modifiers)> =
@@ -333,7 +333,12 @@ impl SkiApp {
         let mut taken = false;
         raw.events.retain(|event| {
             let egui::Event::Key { key, pressed, modifiers, .. } = event else { return true };
-            let ours = keys.iter().any(|(k, m)| k == key && modifiers.command == m.command && modifiers.alt == m.alt && modifiers.shift == m.shift);
+            // Tab belongs to whatever is being typed in; other keys (F6) switch from anywhere.
+            // A bare Tab binding takes Shift+Tab too: with two panes, back is the same as forward
+            let ours = keys.iter().any(|(k, m)| {
+                let shift_ok = modifiers.shift == m.shift || (*k == egui::Key::Tab && m.is_none());
+                k == key && modifiers.command == m.command && modifiers.alt == m.alt && shift_ok && !(typing && *key == egui::Key::Tab)
+            });
             taken |= ours && *pressed;
             !ours
         });
@@ -344,6 +349,11 @@ impl SkiApp {
     pub(super) fn handle_split_keys(&mut self, ctx: &egui::Context) -> bool {
         let mut acted = false;
         if std::mem::take(&mut self.switch_pane_pending) && self.is_split() {
+            // A field being typed in belongs to the pane being left
+            self.is_editing_path = false;
+            if let Some(id) = ctx.memory(|m| m.focused()) {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
             self.focus_other_pane();
             acted = true;
         }
@@ -671,6 +681,31 @@ mod tests {
         let split = app.tabs[app.active_tab].split.as_ref().unwrap();
         assert!(split.partner_unreadable);
         assert_eq!(split.partner.items.as_deref().map(<[FileItem]>::len), Some(0));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn f6_switches_from_text_fields_and_shift_tab_switches_too() {
+        let (mut app, base) = split_app("f6");
+        app.toggle_split();
+        let ctx = app.ctx.clone();
+        let press = |key, shift| egui::RawInput { events: vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers { shift, ..Default::default() } }], ..Default::default() };
+
+        let mut raw = press(egui::Key::Tab, true);
+        app.intercept_switch_pane(&ctx, &mut raw);
+        assert!(raw.events.is_empty() && app.switch_pane_pending, "Shift+Tab switches back, as Tab does");
+
+        app.is_editing_path = true;
+        let mut raw = press(egui::Key::Tab, false);
+        app.intercept_switch_pane(&ctx, &mut raw);
+        assert_eq!(raw.events.len(), 1, "Tab stays with the path field");
+        let mut raw = press(egui::Key::F6, false);
+        app.intercept_switch_pane(&ctx, &mut raw);
+        assert!(raw.events.is_empty() && app.switch_pane_pending, "F6 switches from anywhere");
+        let before = app.tabs[app.active_tab].split.as_ref().unwrap().focused_right;
+        app.handle_split_keys(&ctx);
+        assert_ne!(app.tabs[app.active_tab].split.as_ref().unwrap().focused_right, before);
+        assert!(!app.is_editing_path, "switching leaves the path field");
         let _ = std::fs::remove_dir_all(&base);
     }
 
