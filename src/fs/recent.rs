@@ -59,6 +59,10 @@ fn load_history() -> Vec<Entry> {
 
 /// Remember a file that was opened or a folder that was entered (most recent first).
 pub fn record(path: &std::path::Path) {
+    // Tests open folders under the temp dir by the hundred; they stay out of the user's history
+    if cfg!(test) {
+        return;
+    }
     let Some(file) = history_file() else { return };
     if let Ok(mut last) = LAST_OWN_WRITE.lock() {
         *last = Some(std::time::Instant::now());
@@ -151,6 +155,13 @@ fn percent_decode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn record_leaves_the_real_history_alone_under_test() {
+        let before = history_file().and_then(|f| std::fs::read(f).ok());
+        record(std::path::Path::new("/tmp/ski_recent_probe"));
+        assert_eq!(history_file().and_then(|f| std::fs::read(f).ok()), before, "tests must not write the user's recent files");
+    }
 
     #[test]
     fn stamps_become_epoch_seconds() {
