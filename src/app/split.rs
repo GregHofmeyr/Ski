@@ -61,12 +61,6 @@ impl SkiApp {
         self.tabs[self.active_tab].split.is_some()
     }
 
-    /// The folder the side that is not focused shows.
-    #[cfg(test)]
-    pub(super) fn partner_folder(&self) -> Option<&Path> {
-        self.tabs[self.active_tab].split.as_ref().map(|s| s.partner.current_path.as_path())
-    }
-
     /// Split the tab on screen, the new side opening on the same folder; or go back to one folder,
     /// keeping the focused side.
     pub(super) fn toggle_split(&mut self) {
@@ -395,6 +389,11 @@ mod tests {
         (app, base)
     }
 
+    /// The folder the side that is not focused shows.
+    fn partner_folder(app: &SkiApp) -> Option<&Path> {
+        app.tabs[app.active_tab].split.as_ref().map(|s| s.partner.current_path.as_path())
+    }
+
     /// Show `dir` in the focused pane without recording it in the desktop's recent files.
     fn show(app: &mut SkiApp, dir: PathBuf) {
         app.current_path = dir;
@@ -438,7 +437,7 @@ mod tests {
         assert!(!app.is_split());
         app.toggle_split();
         assert!(app.is_split());
-        assert_eq!(app.partner_folder(), Some(base.join("a").as_path()));
+        assert_eq!(partner_folder(&app), Some(base.join("a").as_path()));
         assert_eq!(app.current_path, base.join("a"));
         let partner = &app.tabs[app.active_tab].split.as_ref().unwrap().partner;
         assert!(partner.items.as_ref().is_some_and(|items| items.iter().any(|i| i.name == "file.txt")), "the partner shows at once");
@@ -461,14 +460,14 @@ mod tests {
         assert_eq!(app.live_pane_id(), live_id);
         app.focus_other_pane();
         assert_eq!(app.current_path, base.join("a"));
-        assert_eq!(app.partner_folder(), Some(base.join("b").as_path()));
+        assert_eq!(partner_folder(&app), Some(base.join("b").as_path()));
         let s = app.tabs[app.active_tab].split.as_ref().unwrap();
         assert!(s.focused_right);
         assert_eq!((s.live_id, s.partner_id), (partner_id, live_id), "each side keeps its own scroll id");
         assert!(app.items.iter().any(|i| i.name == "file.txt"), "the parked listing is shown at once");
         app.focus_other_pane();
         assert_eq!(app.current_path, base.join("b"));
-        assert_eq!(app.partner_folder(), Some(base.join("a").as_path()));
+        assert_eq!(partner_folder(&app), Some(base.join("a").as_path()));
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -481,7 +480,7 @@ mod tests {
         assert!(!app.is_split());
         app.switch_tab(0);
         assert!(app.is_split());
-        assert_eq!(app.partner_folder(), Some(base.join("a").as_path()));
+        assert_eq!(partner_folder(&app), Some(base.join("a").as_path()));
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -534,7 +533,7 @@ mod tests {
         show(&mut app, base.join("b"));
         std::fs::remove_dir_all(base.join("a/inner")).unwrap();
         app.patch_parked_tabs(&BTreeMap::new(), false, &[base.join("a/inner")]);
-        assert_eq!(app.partner_folder(), Some(base.join("a").as_path()));
+        assert_eq!(partner_folder(&app), Some(base.join("a").as_path()));
         let _ = std::fs::remove_dir_all(&base);
     }
 
