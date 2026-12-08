@@ -2747,73 +2747,10 @@ impl eframe::App for SkiApp {
         self.render_chooser_bar(ui);
 
         let central = chrome::content(ui, &theme, |ui| {
-            let background = ui.interact(ui.max_rect(), ui.make_persistent_id("list_background"), egui::Sense::click_and_drag());
-            if background.secondary_clicked() && self.search_query.trim().is_empty() && !self.in_recent()
-                && let Some(pos) = background.interact_pointer_pos() {
-                    self.open_menu(ui.ctx(), pos, MenuTarget::Folder);
-                }
-            if background.clicked() && self.drag_select.is_none() && !self.selection.is_empty() {
-                self.selection.clear();
-                self.selected_index = None;
-                self.anchor = None;
-                self.last_cursor = None;
-            }
-
-            let pinch = ui.input(|i| i.zoom_delta());
-            if pinch != 1.0 && ui.rect_contains_pointer(ui.max_rect()) {
-                self.zoom_accum += pinch.ln();
-                if self.zoom_accum.abs() >= 0.12 {
-                    let delta = if self.zoom_accum > 0.0 { 1 } else { -1 };
-                    self.zoom_accum = 0.0;
-                    self.zoom_icons(delta);
-                }
-            }
-
-            let show_filter_bar = !self.search_query.trim().is_empty() || self.type_filter != TypeFilter::All;
-            material::collapsible(ui, "filter_bar_collapse", show_filter_bar, |ui| {
-                self.render_filter_bar(ui);
-            });
-
-            if self.settings.swipe_navigation && self.chooser.is_none() {
-                let (scroll, now) = ui.input(|i| (i.smooth_scroll_delta, i.time));
-                // Over the listing, below the filter bar, and not while files are being dragged or selected
-                let over = ui.rect_contains_pointer(ui.available_rect_before_wrap()) && self.dnd.is_none() && self.drag_select.is_none();
-                match self.swipe.feed(if over { scroll } else { egui::Vec2::ZERO }, now) {
-                    Some(Swipe::Back) => self.go_back(),
-                    Some(Swipe::Forward) => self.go_forward(),
-                    None => {}
-                }
-            }
-
-            if let Some(err) = &self.error_message {
-                material::empty_state(ui, &self.theme, icons::INFO, tr("This folder can't be opened"), Some(err));
-            } else if self.items.is_empty() {
-                let (icon, title, hint) = if self.loading {
-                    (icons::FOLDER, tr("Loading…"), None)
-                } else if !self.search_query.trim().is_empty() {
-                    if self.search.is_running() {
-                        (icons::SEARCH, tr("Searching…"), None)
-                    } else {
-                        (icons::SEARCH_OFF, tr("No results"), Some(if self.type_filter == TypeFilter::All { tr("Try a different name") } else { tr("Try a different name or file type") }))
-                    }
-                } else if self.in_bookmarks() {
-                    (icons::HEART, tr("No bookmarks yet"), Some(tr("Mark files and folders with a heart to find them here")))
-                } else if self.in_recent() {
-                    (icons::RECENT, tr("Nothing recent yet"), Some(tr("Files you open show up here")))
-                } else if self.in_trash() {
-                    (icons::TRASH, tr("The trash is empty"), Some(tr("Deleted files end up here")))
-                } else if self.type_filter != TypeFilter::All {
-                    (icons::SEARCH_OFF, tr("Nothing matches"), Some(tr("Try another file type in the view options")))
-                } else {
-                    (icons::FOLDER, tr("This folder is empty"), Some(tr("Right-click to create a file or folder")))
-                };
-                material::empty_state(ui, &self.theme, icon, title, hint);
+            if self.is_split() {
+                self.render_split(ui);
             } else {
-                // No fade between the views: switching is instant
-                match self.view_mode {
-                    ViewMode::List => self.render_list_view(ui),
-                    ViewMode::Grid => self.render_grid_view(ui),
-                }
+                self.render_live_pane(ui);
             }
         });
         self.render_selection_pill(&ctx, central.response.rect);
@@ -2898,6 +2835,78 @@ impl SkiApp {
     }
 
     /// One fixed-height row: every control is `CONTROL_HEIGHT` tall and centered on the same axis.
+    /// The folder on show, with its filter bar, empty states and the listing itself.
+    pub(super) fn render_live_pane(&mut self, ui: &mut egui::Ui) {
+        let background = ui.interact(ui.max_rect(), ui.make_persistent_id("list_background"), egui::Sense::click_and_drag());
+        if background.secondary_clicked() && self.search_query.trim().is_empty() && !self.in_recent()
+            && let Some(pos) = background.interact_pointer_pos() {
+                self.open_menu(ui.ctx(), pos, MenuTarget::Folder);
+            }
+        if background.clicked() && self.drag_select.is_none() && !self.selection.is_empty() {
+            self.selection.clear();
+            self.selected_index = None;
+            self.anchor = None;
+            self.last_cursor = None;
+        }
+
+        let pinch = ui.input(|i| i.zoom_delta());
+        if pinch != 1.0 && ui.rect_contains_pointer(ui.max_rect()) {
+            self.zoom_accum += pinch.ln();
+            if self.zoom_accum.abs() >= 0.12 {
+                let delta = if self.zoom_accum > 0.0 { 1 } else { -1 };
+                self.zoom_accum = 0.0;
+                self.zoom_icons(delta);
+            }
+        }
+
+        let show_filter_bar = !self.search_query.trim().is_empty() || self.type_filter != TypeFilter::All;
+        material::collapsible(ui, "filter_bar_collapse", show_filter_bar, |ui| {
+            self.render_filter_bar(ui);
+        });
+
+        if self.settings.swipe_navigation && self.chooser.is_none() {
+            let (scroll, now) = ui.input(|i| (i.smooth_scroll_delta, i.time));
+            // Over the listing, below the filter bar, and not while files are being dragged or selected
+            let over = ui.rect_contains_pointer(ui.available_rect_before_wrap()) && self.dnd.is_none() && self.drag_select.is_none();
+            match self.swipe.feed(if over { scroll } else { egui::Vec2::ZERO }, now) {
+                Some(Swipe::Back) => self.go_back(),
+                Some(Swipe::Forward) => self.go_forward(),
+                None => {}
+            }
+        }
+
+        if let Some(err) = &self.error_message {
+            material::empty_state(ui, &self.theme, icons::INFO, tr("This folder can't be opened"), Some(err));
+        } else if self.items.is_empty() {
+            let (icon, title, hint) = if self.loading {
+                (icons::FOLDER, tr("Loading…"), None)
+            } else if !self.search_query.trim().is_empty() {
+                if self.search.is_running() {
+                    (icons::SEARCH, tr("Searching…"), None)
+                } else {
+                    (icons::SEARCH_OFF, tr("No results"), Some(if self.type_filter == TypeFilter::All { tr("Try a different name") } else { tr("Try a different name or file type") }))
+                }
+            } else if self.in_bookmarks() {
+                (icons::HEART, tr("No bookmarks yet"), Some(tr("Mark files and folders with a heart to find them here")))
+            } else if self.in_recent() {
+                (icons::RECENT, tr("Nothing recent yet"), Some(tr("Files you open show up here")))
+            } else if self.in_trash() {
+                (icons::TRASH, tr("The trash is empty"), Some(tr("Deleted files end up here")))
+            } else if self.type_filter != TypeFilter::All {
+                (icons::SEARCH_OFF, tr("Nothing matches"), Some(tr("Try another file type in the view options")))
+            } else {
+                (icons::FOLDER, tr("This folder is empty"), Some(tr("Right-click to create a file or folder")))
+            };
+            material::empty_state(ui, &self.theme, icon, title, hint);
+        } else {
+            // No fade between the views: switching is instant
+            match self.view_mode {
+                ViewMode::List => self.render_list_view(ui),
+                ViewMode::Grid => self.render_grid_view(ui),
+            }
+        }
+    }
+
     fn render_top_bar(&mut self, ui: &mut egui::Ui, sidebar_visible: bool) {
         let gap = 6.0;
 
@@ -3758,7 +3767,7 @@ impl SkiApp {
         let mut menu_at: Option<(egui::Pos2, MenuTarget)> = None;
         let mut item_rects: Vec<(usize, egui::Rect)> = Vec::with_capacity(self.items.len());
         let mut scroll_delta = 0.0;
-        let tab_scroll_id = ("files_scroll", self.tabs[self.active_tab].id);
+        let tab_scroll_id = ("files_scroll", self.live_pane_id());
         let scroll_out = egui::ScrollArea::vertical().id_salt(tab_scroll_id).auto_shrink([false, false]).show(ui, |ui| {
             let gap = 1.0;
             let width = ui.available_width();
@@ -3856,7 +3865,7 @@ impl SkiApp {
         let mut menu_at: Option<(egui::Pos2, MenuTarget)> = None;
         let mut item_rects: Vec<(usize, egui::Rect)> = Vec::with_capacity(self.items.len());
         let mut scroll_delta = 0.0;
-        let tab_scroll_id = ("files_scroll", self.tabs[self.active_tab].id);
+        let tab_scroll_id = ("files_scroll", self.live_pane_id());
         let scroll_out = egui::ScrollArea::vertical().id_salt(tab_scroll_id).auto_shrink([false, false]).show(ui, |ui| {
             let spacing = 4.0;
             let cols = ((ui.available_width() + spacing) / (cell.x + spacing)).floor().max(1.0) as usize;

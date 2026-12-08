@@ -6,6 +6,35 @@ use tabs::TabState;
 /// Narrowest and widest share of the width the left pane can take.
 pub(super) const SPLIT_RATIO_MIN: f32 = 0.2;
 pub(super) const SPLIT_RATIO_MAX: f32 = 0.8;
+/// Width of the handle between the panes.
+const DIVIDER: f32 = 6.0;
+
+/// The left pane, the right pane and the handle between them.
+pub(super) fn split_rects(area: egui::Rect, ratio: f32, divider: f32) -> (egui::Rect, egui::Rect, egui::Rect) {
+    let usable = (area.width() - divider).max(0.0);
+    let left_w = (usable * ratio.clamp(SPLIT_RATIO_MIN, SPLIT_RATIO_MAX)).round();
+    let left = egui::Rect::from_min_size(area.min, egui::vec2(left_w, area.height()));
+    let handle = egui::Rect::from_min_size(egui::pos2(left.right(), area.top()), egui::vec2(divider, area.height()));
+    let right = egui::Rect::from_min_max(egui::pos2(handle.right(), area.top()), area.max);
+    (left, right, handle)
+}
+
+/// What the listing renderers read and write, set aside while they draw the parked side.
+struct LiveView {
+    selection: BTreeSet<usize>,
+    selected_index: Option<usize>,
+    anchor: Option<usize>,
+    last_cursor: Option<usize>,
+    last_item_rects: Vec<(usize, egui::Rect)>,
+    scroll_to_selected: bool,
+    drag_select: Option<DragSelect>,
+    last_rubberband: Option<egui::Rect>,
+    visible_rows: std::ops::Range<usize>,
+    grid_cols: usize,
+    items: Vec<FileItem>,
+    dnd_view: egui::Rect,
+    dnd: Option<dnd::Dnd>,
+}
 
 /// The parked side of a split tab.
 pub(super) struct Split {
@@ -18,6 +47,9 @@ pub(super) struct Split {
     pub(super) focused_right: bool,
     /// The left pane's share of the width.
     pub(super) ratio: f32,
+    /// Where the parked side was drawn last frame, and its rows, for clicks and drops.
+    pub(super) partner_rect: egui::Rect,
+    pub(super) partner_rows: Vec<(usize, egui::Rect)>,
     /// The partner's folder being read in the background, when it had no listing or a stale one.
     partner_read: Option<(PathBuf, mpsc::Receiver<std::io::Result<Vec<FileItem>>>)>,
 }
@@ -49,7 +81,7 @@ impl SkiApp {
             partner.items = shows_folder.then(|| self.items.clone());
             let (partner_id, live_id) = (self.next_tab_id, self.next_tab_id + 1);
             self.next_tab_id += 2;
-            self.tabs[self.active_tab].split = Some(Split { partner, partner_id, live_id, focused_right: false, ratio: 0.5, partner_read: None });
+            self.tabs[self.active_tab].split = Some(Split { partner, partner_id, live_id, focused_right: false, ratio: 0.5, partner_rect: egui::Rect::NOTHING, partner_rows: Vec::new(), partner_read: None });
         }
         self.resync_watch();
     }
@@ -105,6 +137,134 @@ impl SkiApp {
             ctx.request_repaint();
         });
         split.partner_read = Some((path, rx));
+    }
+
+    /// Draw the two sides of a split tab with the handle between them.
+    pub(super) fn render_split(&mut self, ui: &mut egui::Ui) {
+        let area = ui.available_rect_before_wrap();
+        let Some(split) = self.tabs[self.active_tab].split.as_ref() else { return self.render_live_pane(ui) };
+        let (left, right, handle) = split_rects(area, split.ratio, DIVIDER);
+        let (live_rect, partner_rect) = if split.focused_right { (right, left) } else { (left, right) };
+
+        let drag = ui.interact(handle, ui.make_persistent_id("split_divider"), egui::Sense::drag());
+        if drag.hovered() || drag.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        if drag.dragged() && let Some(pos) = drag.interact_pointer_pos() {
+            let ratio = ((pos.x - area.left() - DIVIDER / 2.0) / (area.width() - DIVIDER).max(1.0)).clamp(SPLIT_RATIO_MIN, SPLIT_RATIO_MAX);
+            if let Some(split) = self.tabs[self.active_tab].split.as_mut() {
+                split.ratio = ratio;
+            }
+        }
+        let line = if drag.hovered() || drag.dragged() { self.theme.mauve } else { self.theme.surface1 };
+        ui.painter().vline(handle.center().x, handle.y_range(), egui::Stroke::new(1.0, line));
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(live_rect), |ui| self.render_live_pane(ui));
+        self.render_partner_pane(ui, partner_rect);
+
+        let outline = egui::Stroke::new(1.5, self.theme.mauve.gamma_multiply(0.7));
+        ui.painter().rect_stroke(live_rect.shrink(1.0), self.theme.border_radius, outline, egui::StrokeKind::Inside);
+        ui.allocate_rect(area, egui::Sense::hover());
+    }
+
+    /// The parked side: its listing drawn dimmed and still, by lending it the fields the renderers
+    /// use; a click on it focuses it and selects what was under the pointer.
+    fn render_partner_pane(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+        let tab = self.active_tab;
+        let Some(split) = self.tabs[tab].split.as_mut() else { return };
+        split.partner_rect = rect;
+        let partner_id = split.partner_id;
+        let shows_listing = split.partner.items.is_some() && split.partner.search_query.trim().is_empty();
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(("split_partner", partner_id)));
+        child.disable();
+        if shows_listing {
+            let saved = self.lend_view_to_partner();
+            self.split_drawing_partner = true;
+            match self.view_mode {
+                ViewMode::List => self.render_list_view(&mut child),
+                ViewMode::Grid => self.render_grid_view(&mut child),
+            }
+            self.split_drawing_partner = false;
+            self.take_view_back(saved);
+        } else {
+            let theme = self.theme;
+            material::empty_state(&mut child, &theme, icons::FOLDER, tr("Click to show"), None);
+            if let Some(split) = self.tabs[tab].split.as_mut() {
+                split.partner_rows.clear();
+            }
+        }
+
+        let click = ui.interact(rect, ui.make_persistent_id(("split_partner_click", partner_id)), egui::Sense::click());
+        if click.clicked() {
+            let under = click.interact_pointer_pos().and_then(|pos| {
+                let split = self.tabs[tab].split.as_ref()?;
+                let (idx, _) = split.partner_rows.iter().find(|(_, r)| r.contains(pos))?;
+                split.partner.items.as_ref()?.get(*idx).map(|i| i.path.clone())
+            });
+            self.focus_other_pane();
+            if let Some(path) = under {
+                self.select_path(&path);
+            }
+        }
+    }
+
+    /// Put the parked side's folder, listing and selection where the renderers look, keeping the
+    /// focused side's own in the returned value.
+    fn lend_view_to_partner(&mut self) -> LiveView {
+        let tab = self.active_tab;
+        let split = self.tabs[tab].split.as_mut().expect("split tab");
+        let partner = &mut split.partner;
+        std::mem::swap(&mut self.current_path, &mut partner.current_path);
+        std::mem::swap(&mut self.search_query, &mut partner.search_query);
+        std::mem::swap(&mut self.type_filter, &mut partner.type_filter);
+        std::mem::swap(&mut self.sort_by, &mut partner.sort_by);
+        std::mem::swap(&mut self.sort_order, &mut partner.sort_order);
+        let items = partner.items.take().unwrap_or_default();
+        let chosen: HashSet<&PathBuf> = partner.selection.iter().collect();
+        let selection: BTreeSet<usize> = if chosen.is_empty() { BTreeSet::new() } else { items.iter().enumerate().filter(|(_, i)| chosen.contains(&i.path)).map(|(n, _)| n).collect() };
+        let focused = partner.focus.as_ref().and_then(|f| items.iter().position(|i| &i.path == f));
+        LiveView {
+            items: std::mem::replace(&mut self.items, items),
+            selection: std::mem::replace(&mut self.selection, selection),
+            selected_index: std::mem::replace(&mut self.selected_index, focused),
+            anchor: self.anchor.take(),
+            last_cursor: self.last_cursor.take(),
+            last_item_rects: std::mem::take(&mut self.last_item_rects),
+            scroll_to_selected: std::mem::take(&mut self.scroll_to_selected),
+            drag_select: self.drag_select.take(),
+            last_rubberband: self.last_rubberband.take(),
+            visible_rows: self.visible_rows.clone(),
+            grid_cols: self.grid_cols,
+            dnd_view: self.dnd_view,
+            dnd: self.dnd.take(),
+        }
+    }
+
+    /// Undo `lend_view_to_partner`, keeping the rows the parked side was drawn with.
+    fn take_view_back(&mut self, saved: LiveView) {
+        let partner_items = std::mem::replace(&mut self.items, saved.items);
+        let rows = std::mem::replace(&mut self.last_item_rects, saved.last_item_rects);
+        self.selection = saved.selection;
+        self.selected_index = saved.selected_index;
+        self.anchor = saved.anchor;
+        self.last_cursor = saved.last_cursor;
+        self.scroll_to_selected = saved.scroll_to_selected;
+        self.drag_select = saved.drag_select;
+        self.last_rubberband = saved.last_rubberband;
+        self.visible_rows = saved.visible_rows;
+        self.grid_cols = saved.grid_cols;
+        self.dnd_view = saved.dnd_view;
+        self.dnd = saved.dnd;
+        let tab = self.active_tab;
+        let split = self.tabs[tab].split.as_mut().expect("split tab");
+        let partner = &mut split.partner;
+        std::mem::swap(&mut self.current_path, &mut partner.current_path);
+        std::mem::swap(&mut self.search_query, &mut partner.search_query);
+        std::mem::swap(&mut self.type_filter, &mut partner.type_filter);
+        std::mem::swap(&mut self.sort_by, &mut partner.sort_by);
+        std::mem::swap(&mut self.sort_order, &mut partner.sort_order);
+        partner.items = Some(partner_items);
+        split.partner_rows = rows;
     }
 
     /// The id that keeps the scroll position and animations of the side being drawn apart.
@@ -259,6 +419,22 @@ mod tests {
         app.resync_watch();
         assert!(app.parked_watch_targets().contains(&base.join("a")));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn split_rects_divides_and_clamps() {
+        let area = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1006.0, 500.0));
+        let (l, r, d) = split_rects(area, 0.5, 6.0);
+        assert_eq!(l.width(), 500.0);
+        assert_eq!(r.width(), 500.0);
+        assert_eq!(d.width(), 6.0);
+        assert_eq!(l.right(), d.left());
+        assert_eq!(d.right(), r.left());
+        assert_eq!((l.height(), r.height()), (500.0, 500.0));
+        let (l, _, _) = split_rects(area, 0.05, 6.0);
+        assert_eq!(l.width(), 200.0);
+        let (l, _, _) = split_rects(area, 0.95, 6.0);
+        assert_eq!(l.width(), 800.0);
     }
 
     #[test]
