@@ -61,6 +61,8 @@ pub(super) struct TerminalPane {
     follow: Option<PathBuf>,
     exited: bool,
     last_sent: Option<PathBuf>,
+    /// Shown at least once: the frame that opens it may still hold the key that opened it.
+    drawn: bool,
 }
 
 impl TerminalPane {
@@ -104,7 +106,7 @@ impl TerminalPane {
         let (tx, events) = mpsc::channel();
         let settings = egui_term::BackendSettings { shell, args, working_directory: Some(cwd.to_path_buf()), env };
         let backend = egui_term::TerminalBackend::new(id, ctx.clone(), tx, settings).map_err(io::Error::other)?;
-        Ok(Self { backend, events, follow, exited: false, last_sent: None })
+        Ok(Self { backend, events, follow, exited: false, last_sent: None, drawn: false })
     }
 
     /// The shell's pid (it leads its own process group and session).
@@ -345,8 +347,9 @@ impl SkiApp {
                 split.terminal_focused = false;
             }
         }
-        let focused = split.terminal_focused;
         let Some(pane) = split.terminal.as_mut() else { return live_rect };
+        // Keys handled this frame (F4, the menu's Enter) were for Ski, not for the new shell
+        let focused = split.terminal_focused && std::mem::replace(&mut pane.drawn, true);
         let inner = rect.shrink(8.0);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
         // Ski hands egui's copied text on to the system clipboard (see `copy_text_out`)
@@ -577,8 +580,9 @@ mod tests {
         let mut raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))), events, focused: window_focused, ..Default::default() };
         eframe::App::raw_input_hook(app, &ctx, &mut raw);
         let mut out = ctx.run_ui(raw, |ui| {
-            app.render_split(ui);
+            // As in `ui`: keys first, then the panes
             app.handle_keyboard_inputs(ui.ctx());
+            app.render_split(ui);
         });
         out.textures_delta.clear();
     }
@@ -594,6 +598,23 @@ mod tests {
         frame_with(&mut app, vec![egui::Event::Text("zq".into()), key(egui::Key::Enter, egui::Modifiers::NONE)], false);
         let term = app.tabs[app.active_tab].split.as_mut().unwrap().terminal.as_mut().unwrap();
         assert!(wait_for_text(&mut term.backend, "zq", 2), "typed text reached the shell: {:?}", screen_text(&mut term.backend).trim());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_key_that_opens_the_terminal_is_not_typed_into_it() {
+        let (mut app, base) = app_in("f4_leak");
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![key(egui::Key::F4, egui::Modifiers::NONE)]);
+        assert!(split(&app).terminal.is_some(), "F4 opened it");
+        for _ in 0..3 {
+            frame(&mut app, vec![]);
+        }
+        frame(&mut app, vec![egui::Event::Text("ok".into()), key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        let term = app.tabs[app.active_tab].split.as_mut().unwrap().terminal.as_mut().unwrap();
+        assert!(wait_for_text(&mut term.backend, "ok", 2));
+        let text = screen_text(&mut term.backend);
+        assert!(!text.contains("^[") && !text.contains("OS"), "F4 leaked in: {:?}", text.trim());
         let _ = std::fs::remove_dir_all(&base);
     }
 
