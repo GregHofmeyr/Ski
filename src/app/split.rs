@@ -213,8 +213,10 @@ impl SkiApp {
     /// Take the Switch pane keys out of the input before egui sees them, so egui doesn't move the
     /// keyboard focus with Tab; they are acted on in `handle_split_keys`. Only while a split tab is on
     /// screen and nothing (a text field, a button reached with Tab, a dialog or menu) has the keyboard.
+    /// The path and search fields count from the frame they open, before egui hands them the focus.
     pub(super) fn intercept_switch_pane(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        if !self.is_split() || self.picking() || self.dialog.is_some() || self.menu.is_some() || self.capturing_key || ctx.memory(|m| m.focused()).is_some() {
+        let typing = self.is_editing_path || self.focus_search || ctx.memory(|m| m.focused()).is_some();
+        if !self.is_split() || self.picking() || self.dialog.is_some() || self.menu.is_some() || self.capturing_key || typing {
             return;
         }
         let keys: Vec<(egui::Key, egui::Modifiers)> =
@@ -545,6 +547,19 @@ mod tests {
         app.switch_pane_pending = false;
         app.intercept_switch_pane(&ctx, &mut raw);
         assert!(raw.events.is_empty() && app.switch_pane_pending, "F6 too");
+
+        // The path field and the search field keep Tab, even on the frame before they take the focus
+        app.switch_pane_pending = false;
+        app.is_editing_path = true;
+        let mut raw = egui::RawInput { events: vec![key_event(egui::Key::Tab, true)], ..Default::default() };
+        app.intercept_switch_pane(&ctx, &mut raw);
+        assert_eq!(raw.events.len(), 1, "path field");
+        app.is_editing_path = false;
+        app.focus_search = true;
+        app.intercept_switch_pane(&ctx, &mut raw);
+        assert_eq!(raw.events.len(), 1, "search field about to take the focus");
+        app.focus_search = false;
+        assert!(!app.switch_pane_pending);
 
         // A dialog keeps its Tab
         app.switch_pane_pending = false;
